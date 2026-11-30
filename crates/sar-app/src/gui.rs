@@ -100,7 +100,9 @@ use sar_core::{
     format_parallel_library_sdf, EnumeratedLibraryMember, LibraryPreFilterMode, LibrarySynthesisMode,
     ParallelLibConfig, ParallelLibraryReport, CURATED_LIBRARY_SCHEMES,
     export_pareto_frontier_csv, export_pareto_frontier_json, rank_pareto_frontier,
-    ParetoFrontierReport, ParetoObjectiveProfile, analyze_binding_pocket,
+    ParetoFrontierReport, ParetoObjectiveProfile,
+    aggregate_mmp_transforms, export_mmp_transforms_csv, export_mmp_transforms_json,
+    export_mmps_csv, analyze_binding_pocket,
     curated_pocket_pdb_text, export_pocket_complementarity_csv, fetch_rcsb_pdb_text, format_pocket_poses_sdf,
     parse_pdb_structure, score_ligand_in_pocket, screen_dataset_against_pocket, PocketCavityAnalysis,
     PocketComplementarityResult, CURATED_PDB_POCKETS, evolve_de_novo_molecules, export_de_novo_candidates_csv,
@@ -539,7 +541,7 @@ impl WorkbenchTab {
             Self::SaliViewport => "1 sali map cliff wgpu chemical space heatmap ecfp4",
             Self::StructureGrid => "2 grid 2d structure pains smarts depiction",
             Self::MurckoScaffolds => "3 murcko scaffold ring framework cluster",
-            Self::MatchedPairs => "4 mmp matched molecular pair hussain rea transform",
+            Self::MatchedPairs => "4 mmp matched molecular pair hussain rea transform rules csv json lle",
             Self::SarMatrix => "5 free wilson qsar rgroup r-group matrix ridge",
             Self::ActiveLearningStudio => "29 active learning bayesian optimization qsar gaussian process gp random forest ensemble expected improvement ei ucb epistemic uncertainty conformal kriging",
             Self::Sketcher => "6 sketcher draw edit canvas smiles molecule",
@@ -1185,6 +1187,10 @@ pub struct SarAtlasGuiApp {
     cliffs_only_edges: bool,
     selected_mol: usize,
     compare_pair: Option<(usize, usize)>,
+    mmp_show_transforms: bool,
+    mmp_target_filter: String,
+    mmp_export_csv_buf: String,
+    mmp_export_json_buf: String,
 
     visible_mask: Vec<bool>,
     gpu_nodes: Arc<Vec<GpuNodeInstance>>,
@@ -1732,6 +1738,10 @@ impl SarAtlasGuiApp {
             cliffs_only_edges: false,
             selected_mol: seed_idx,
             compare_pair: None,
+            mmp_show_transforms: false,
+            mmp_target_filter: String::new(),
+            mmp_export_csv_buf: "mmp_pairs.csv".to_string(),
+            mmp_export_json_buf: "mmp_transform_rules.json".to_string(),
             visible_mask: vec![true; n],
             gpu_nodes: Arc::new(Vec::new()),
             gpu_edges: Arc::new(Vec::new()),
@@ -6223,7 +6233,45 @@ impl SarAtlasGuiApp {
     }
 
     fn render_mmp_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Hussain & Rea (2010) Matched Molecular Pairs & Core Bioisosteres");
+        ui.heading("Hussain & Rea (2010) Matched Molecular Pairs & Transform Rules");
+        let summaries = aggregate_mmp_transforms(&self.ds);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.mmp_show_transforms, false, format!("Individual Pairs ({})", self.ds.mmps.len()));
+            ui.selectable_value(&mut self.mmp_show_transforms, true, format!("Transform Rules ({})", summaries.len()));
+            ui.separator();
+            ui.label("Target filter:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mmp_target_filter)
+                    .hint_text("e.g. EGFR")
+                    .desired_width(90.0),
+            );
+            ui.separator();
+            if ui.small_button("Export CSV").clicked() {
+                let target_path = if self.mmp_show_transforms {
+                    "mmp_transform_rules.csv"
+                } else {
+                    self.mmp_export_csv_buf.trim()
+                };
+                let csv = if self.mmp_show_transforms {
+                    export_mmp_transforms_csv(&summaries)
+                } else {
+                    export_mmps_csv(&self.ds)
+                };
+                match std::fs::write(target_path, csv) {
+                    Ok(()) => self.status_banner = format!("Exported MMP CSV -> {target_path}"),
+                    Err(e) => self.status_banner = format!("MMP CSV export error: {e}"),
+                }
+            }
+            if ui.small_button("Export Rules JSON").clicked() {
+                let jp = self.mmp_export_json_buf.trim();
+                let json = export_mmp_transforms_json(&self.ds, &summaries);
+                match std::fs::write(jp, json) {
+                    Ok(()) => self.status_banner = format!("Exported MMP transform rules JSON -> {jp}"),
+                    Err(e) => self.status_banner = format!("MMP JSON export error: {e}"),
+                }
+            }
+        });
+        ui.separator();
 
         if let Some((a, b)) = self.compare_pair {
             if a < self.ds.mols.len() && b < self.ds.mols.len() {
@@ -6256,52 +6304,106 @@ impl SarAtlasGuiApp {
             }
         }
 
+        let tgt_q = self.mmp_target_filter.trim().to_ascii_lowercase();
         let mut pair_req: Option<(usize, usize)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("mmp_table_grid")
-                .striped(true)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.strong("From Compound");
-                    ui.strong("To Compound");
-                    ui.strong("Target");
-                    ui.strong("Mode");
-                    ui.strong("R-Group / Core Transform");
-                    ui.strong("d_pAct");
-                    ui.strong("d_cLogP");
-                    ui.strong("d_TPSA");
-                    ui.strong("d_LLE");
-                    ui.strong("Compare");
-                    ui.end_row();
-
-                    for mmp in self
-                        .ds
-                        .mmps
-                        .iter()
-                        .filter(|m| {
-                            self.visible_mask.get(m.mol_from).copied().unwrap_or(true)
-                                && self.visible_mask.get(m.mol_to).copied().unwrap_or(true)
-                        })
-                        .take(120)
-                    {
-                        ui.label(&self.ds.mols[mmp.mol_from].name);
-                        ui.label(&self.ds.mols[mmp.mol_to].name);
-                        ui.label(&mmp.target);
-                        ui.label(mmp.kind.label());
-                        ui.monospace(&mmp.transform);
-                        ui.colored_label(
-                            Color32::from_rgb(52, 211, 153),
-                            format!("{:+.2}", mmp.delta_pact),
-                        );
-                        ui.monospace(format!("{:+.2}", mmp.delta_clogp));
-                        ui.monospace(format!("{:+.1}", mmp.delta_tpsa));
-                        ui.monospace(format!("{:+.2}", mmp.delta_lle));
-                        if ui.small_button("Diff 2D").clicked() {
-                            pair_req = Some((mmp.mol_from, mmp.mol_to));
-                        }
+            if self.mmp_show_transforms {
+                egui::Grid::new("mmp_transforms_grid")
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("Mode");
+                        ui.strong("R-Group / Core Transform");
+                        ui.strong("Pairs");
+                        ui.strong("Targets");
+                        ui.strong("Mean d_pAct (+/-SD)");
+                        ui.strong("Range");
+                        ui.strong("Mean d_LogP");
+                        ui.strong("Mean d_LLE");
+                        ui.strong("Mean d_QED");
+                        ui.strong("Gain%");
+                        ui.strong("Example");
                         ui.end_row();
-                    }
-                });
+
+                        for s in summaries
+                            .iter()
+                            .filter(|s| {
+                                tgt_q.is_empty()
+                                    || s.targets
+                                        .iter()
+                                        .any(|t| t.to_ascii_lowercase().contains(&tgt_q))
+                            })
+                            .take(120)
+                        {
+                            ui.label(s.kind.label());
+                            ui.monospace(&s.transform);
+                            ui.monospace(format!("{}", s.pair_count));
+                            ui.monospace(format!("{}", s.target_count));
+                            ui.colored_label(
+                                if s.mean_delta_pact >= 0.0 {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                },
+                                format!("{:+.2} (+/-{:.2})", s.mean_delta_pact, s.std_delta_pact),
+                            );
+                            ui.monospace(format!("{:+.2}..{:+.2}", s.min_delta_pact, s.max_delta_pact));
+                            ui.monospace(format!("{:+.2}", s.mean_delta_clogp));
+                            ui.monospace(format!("{:+.2}", s.mean_delta_lle));
+                            ui.monospace(format!("{:+.3}", s.mean_delta_qed));
+                            ui.monospace(format!("{:.0}%", s.potency_gain_rate_pct));
+                            ui.small(s.example_pairs.first().map(String::as_str).unwrap_or("-"));
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                egui::Grid::new("mmp_table_grid")
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("From Compound");
+                        ui.strong("To Compound");
+                        ui.strong("Target");
+                        ui.strong("Mode");
+                        ui.strong("R-Group / Core Transform");
+                        ui.strong("d_pAct");
+                        ui.strong("d_cLogP");
+                        ui.strong("d_TPSA");
+                        ui.strong("d_LLE");
+                        ui.strong("Compare");
+                        ui.end_row();
+
+                        for mmp in self
+                            .ds
+                            .mmps
+                            .iter()
+                            .filter(|m| {
+                                self.visible_mask.get(m.mol_from).copied().unwrap_or(true)
+                                    && self.visible_mask.get(m.mol_to).copied().unwrap_or(true)
+                                    && (tgt_q.is_empty()
+                                        || m.target.to_ascii_lowercase().contains(&tgt_q))
+                            })
+                            .take(120)
+                        {
+                            ui.label(&self.ds.mols[mmp.mol_from].name);
+                            ui.label(&self.ds.mols[mmp.mol_to].name);
+                            ui.label(&mmp.target);
+                            ui.label(mmp.kind.label());
+                            ui.monospace(&mmp.transform);
+                            ui.colored_label(
+                                Color32::from_rgb(52, 211, 153),
+                                format!("{:+.2}", mmp.delta_pact),
+                            );
+                            ui.monospace(format!("{:+.2}", mmp.delta_clogp));
+                            ui.monospace(format!("{:+.1}", mmp.delta_tpsa));
+                            ui.monospace(format!("{:+.2}", mmp.delta_lle));
+                            if ui.small_button("Diff 2D").clicked() {
+                                pair_req = Some((mmp.mol_from, mmp.mol_to));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
         });
 
         if let Some((from_i, to_i)) = pair_req {
@@ -18248,6 +18350,7 @@ impl SarAtlasGuiApp {
             Compound(usize),
             ToggleZen,
             ToggleFilters,
+            ToggleParetoOnly,
             LoadBenchmark26,
         }
 
@@ -18256,7 +18359,7 @@ impl SarAtlasGuiApp {
 
         let mut matches: Vec<(i32, PaletteEntry)> = Vec::new();
 
-        // 1. Score all 22 Workbench Modules
+        // 1. Score all 39 Workbench Modules
         for t in WorkbenchTab::ALL {
             let hay_title = t.sub_label().to_ascii_lowercase();
             let hay_dom = t.domain().pill_label().to_ascii_lowercase();
@@ -18284,6 +18387,7 @@ impl SarAtlasGuiApp {
         for (kw, sc_base, act) in [
             ("zen fullscreen full canvas f11", 75, PaletteEntry::ToggleZen),
             ("filter smarts drawer bar ctrl+f", 74, PaletteEntry::ToggleFilters),
+            ("pareto only frontier leads filter rank", 73, PaletteEntry::ToggleParetoOnly),
             ("benchmark 26 reload dataset", 72, PaletteEntry::LoadBenchmark26),
         ] {
             if !tokens.is_empty() && tokens.iter().all(|tk| kw.contains(tk)) {
@@ -18444,6 +18548,17 @@ impl SarAtlasGuiApp {
                                         activate_idx = Some(idx);
                                     }
                                 }
+                                PaletteEntry::ToggleParetoOnly => {
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            "[Filter Action]  Toggle Pareto-Optimal Leads Only",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate_idx = Some(idx);
+                                    }
+                                }
                                 PaletteEntry::LoadBenchmark26 => {
                                     if ui
                                         .selectable_label(
@@ -18476,6 +18591,15 @@ impl SarAtlasGuiApp {
                     PaletteEntry::ToggleFilters => {
                         self.zen_canvas_mode = false;
                         self.show_filter_drawer = !self.show_filter_drawer;
+                    }
+                    PaletteEntry::ToggleParetoOnly => {
+                        self.pareto_only = !self.pareto_only;
+                        self.rebuild_visibility_and_gpu();
+                        self.status_banner = if self.pareto_only {
+                            "Filtered active view to Pareto-optimal leads.".to_string()
+                        } else {
+                            "Cleared Pareto-only filter.".to_string()
+                        };
                     }
                     PaletteEntry::LoadBenchmark26 => {
                         let ds = DatasetAnalysis::from_molecules(load_benchmark_26(), 0.30, 6.0);

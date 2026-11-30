@@ -33,8 +33,11 @@
 ## Quick Start & CLI Usage
 
 ```bash
-# Run all 74 offline unit and integration tests across sar-core and sar-app
+# Run all 77 offline unit and integration tests across sar-core and sar-app
 cargo test --workspace --release
+
+# Aggregate recurring Hussain-Rea MMP transform rules (mean ΔpAct/ΔcLogP/ΔLLE/ΔQED) and export CSV/JSON
+cargo run --release -- mmp --transforms --top 20 --export-csv mmp_transform_rules.csv --export-json mmp_transform_rules.json
 
 # Rank compounds by multi-objective Pareto frontier (pAct / QED / ADMET) and export JSON/CSV
 cargo run --release -- pareto --profile balanced-admet --export-json pareto_frontier.json --export-csv pareto_frontier.csv
@@ -125,7 +128,8 @@ See [`CITATION.cff`](CITATION.cff) for machine-readable BibTeX/CFF metadata, [`d
 
 ## Verification & Validation Telemetry
 
-- **Workspace Suite**: `cargo test --workspace` (`72 passed; 0 failed`: `60` `sar-core` unit tests, `3` `headless_validation` benchmarks, `9` `sar-app` unit/GUI tests).
+- **Workspace Suite**: `cargo test --workspace --release` (`77 passed; 0 failed`: `64` `sar-core` unit tests, `3` `headless_validation` benchmarks, `10` `sar-app` unit/GUI tests).
+- **MMP Transform Aggregation (`mmp.rs`, `MatchedPairs` & `Ctrl+K`)**: `aggregate_mmp_transforms` groups recurring R-group and core bioisostere rules across targets (`mean ± SD` `ΔpAct`, `ΔcLogP`, `ΔLLE`, `ΔQED`, `ΔESOL`, `ΔSA`, potency-gain hit-rate) with CLI (`mmp --transforms --export-csv --export-json`), GUI **Transform Rules** toggle, and `Ctrl+K` Pareto filter toggle.
 - **Oral PBPK Conservation (`pbpk_oral.rs`)**: Closed-system zero-elimination mass across `y[0..=18]` conserves dosed nmol to `< 1e-6` nmol, with brain partitioning `V_u,brain = V_brain / fu_brain` and supersaturated luminal weak-base precipitation above `c_sat_si_nm`.
 - **RBFE & Solvation (`rbfe_network.rs`)**: `solve_bennett_bar` matches exact analytical Shirts-Chodera SE without artificial `+0.002` floor bias (`1e-12` floor only), and Born solvation scales as `1 / r_eff`.
 - **Benchmark (`validation/sar_atlas_validation_summary.json`)**: `26` curated molecules (`mean QED = 0.715`, `mean CNS-MPO = 4.87`, `11` Pareto leads), `Haloperidol Kp,uu,brain = 0.923` vs. `Lapatinib Kp,uu,brain = 0.062`, and Lomap Dopamine D2 cycle closure `0.000 kcal/mol` post-MLE (`11` nodes, `15` edges, `6` cycles).

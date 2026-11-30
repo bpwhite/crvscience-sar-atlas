@@ -23,8 +23,10 @@
 use crate::mol::{Element, Molecule};
 use crate::physchem::PhyschemProfile;
 use crate::scaffold::{murcko_signatures, wl_subgraph_hash};
+use crate::DatasetAnalysis;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MmpKind {
@@ -463,5 +465,380 @@ fn atom_with_h(mol: &Molecule, u: usize) -> String {
         format!("{}H", sym)
     } else {
         format!("{}H{}", sym, h)
+    }
+}
+
+/// Aggregated statistics for a recurring Hussain-Rea MMP or bioisosteric core transform.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MmpTransformSummary {
+    pub kind: MmpKind,
+    pub transform: String,
+    pub pair_count: usize,
+    pub target_count: usize,
+    pub targets: Vec<String>,
+    pub mean_delta_pact: f64,
+    pub std_delta_pact: f64,
+    pub min_delta_pact: f64,
+    pub max_delta_pact: f64,
+    pub mean_delta_clogp: f64,
+    pub mean_delta_tpsa: f64,
+    pub mean_delta_lle: f64,
+    pub mean_delta_qed: f64,
+    pub mean_delta_esol: f64,
+    pub mean_delta_sa: f64,
+    pub potency_gain_rate_pct: f64,
+    pub lle_gain_rate_pct: f64,
+    pub example_pairs: Vec<String>,
+}
+
+/// Aggregate individual MMP pairs into recurring medicinal-chemistry transform rules
+/// with mean/range `ΔpAct`, `ΔcLogP`, `ΔTPSA`, `ΔLLE`, `ΔQED`, `ΔESOL`, and `ΔSA` statistics.
+pub fn aggregate_mmp_transforms(ds: &DatasetAnalysis) -> Vec<MmpTransformSummary> {
+    if ds.mmps.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: BTreeMap<(u8, String), Vec<&MatchedMolecularPair>> = BTreeMap::new();
+    for mmp in &ds.mmps {
+        let k_ord = match mmp.kind {
+            MmpKind::SingleCutRGroup => 0,
+            MmpKind::SymmetricTwinCut => 1,
+            MmpKind::CoreBioisostere => 2,
+        };
+        grouped
+            .entry((k_ord, mmp.transform.clone()))
+            .or_default()
+            .push(mmp);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((_, transform), pairs) in grouped {
+        let kind = pairs[0].kind;
+        let n = pairs.len() as f64;
+        let mut target_set = BTreeSet::new();
+        let mut dp_vals = Vec::with_capacity(pairs.len());
+        let mut sum_dp = 0.0;
+        let mut sum_dlogp = 0.0;
+        let mut sum_dtpsa = 0.0;
+        let mut sum_dlle = 0.0;
+        let mut sum_dqed = 0.0;
+        let mut sum_desol = 0.0;
+        let mut sum_dsa = 0.0;
+        let mut min_dp = f64::INFINITY;
+        let mut max_dp = f64::NEG_INFINITY;
+        let mut pact_gain_cnt = 0usize;
+        let mut lle_gain_cnt = 0usize;
+
+        for p in &pairs {
+            target_set.insert(p.target.clone());
+            dp_vals.push(p.delta_pact);
+            sum_dp += p.delta_pact;
+            sum_dlogp += p.delta_clogp;
+            sum_dtpsa += p.delta_tpsa;
+            sum_dlle += p.delta_lle;
+            if p.delta_pact < min_dp {
+                min_dp = p.delta_pact;
+            }
+            if p.delta_pact > max_dp {
+                max_dp = p.delta_pact;
+            }
+            if p.delta_pact > 0.15 {
+                pact_gain_cnt += 1;
+            }
+            if p.delta_lle > 0.15 {
+                lle_gain_cnt += 1;
+            }
+            if let (Some(pf), Some(pt)) = (ds.profiles.get(p.mol_from), ds.profiles.get(p.mol_to)) {
+                sum_dqed += pt.qed_mean - pf.qed_mean;
+            }
+            if let (Some(af), Some(at)) = (ds.admet.get(p.mol_from), ds.admet.get(p.mol_to)) {
+                sum_desol += at.esol_logs - af.esol_logs;
+            }
+            if let (Some(sf), Some(st)) = (
+                ds.synth_access.get(p.mol_from),
+                ds.synth_access.get(p.mol_to),
+            ) {
+                sum_dsa += st.sa_score - sf.sa_score;
+            }
+        }
+
+        let mean_dp = sum_dp / n;
+        let var_dp = dp_vals
+            .iter()
+            .map(|&v| (v - mean_dp).powi(2))
+            .sum::<f64>()
+            / n;
+        let mut examples: Vec<String> = Vec::new();
+        for p in pairs.iter().take(3) {
+            let from_name = ds
+                .mols
+                .get(p.mol_from)
+                .map(|m| m.name.as_str())
+                .unwrap_or("?");
+            let to_name = ds
+                .mols
+                .get(p.mol_to)
+                .map(|m| m.name.as_str())
+                .unwrap_or("?");
+            examples.push(format!("{from_name} -> {to_name} ({:+.2})", p.delta_pact));
+        }
+
+        out.push(MmpTransformSummary {
+            kind,
+            transform,
+            pair_count: pairs.len(),
+            target_count: target_set.len(),
+            targets: target_set.into_iter().collect(),
+            mean_delta_pact: mean_dp,
+            std_delta_pact: var_dp.sqrt(),
+            min_delta_pact: if min_dp.is_finite() { min_dp } else { 0.0 },
+            max_delta_pact: if max_dp.is_finite() { max_dp } else { 0.0 },
+            mean_delta_clogp: sum_dlogp / n,
+            mean_delta_tpsa: sum_dtpsa / n,
+            mean_delta_lle: sum_dlle / n,
+            mean_delta_qed: sum_dqed / n,
+            mean_delta_esol: sum_desol / n,
+            mean_delta_sa: sum_dsa / n,
+            potency_gain_rate_pct: (pact_gain_cnt as f64 / n) * 100.0,
+            lle_gain_rate_pct: (lle_gain_cnt as f64 / n) * 100.0,
+            example_pairs: examples,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.pair_count
+            .cmp(&a.pair_count)
+            .then_with(|| {
+                b.mean_delta_pact
+                    .abs()
+                    .partial_cmp(&a.mean_delta_pact.abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.transform.cmp(&b.transform))
+    });
+    out
+}
+
+fn csv_escape(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Export all discovered individual Matched Molecular Pairs to RFC 4180 CSV.
+pub fn export_mmps_csv(ds: &DatasetAnalysis) -> String {
+    let mut out = String::from(
+        "from_id,from_name,to_id,to_name,target,mode,transform,core_label,delta_pact,delta_clogp,delta_tpsa,delta_lle,delta_qed,delta_esol,delta_sa\n",
+    );
+    for p in &ds.mmps {
+        let (fid, fname) = ds
+            .mols
+            .get(p.mol_from)
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .unwrap_or(("", ""));
+        let (tid, tname) = ds
+            .mols
+            .get(p.mol_to)
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .unwrap_or(("", ""));
+        let dqed = match (ds.profiles.get(p.mol_from), ds.profiles.get(p.mol_to)) {
+            (Some(pf), Some(pt)) => pt.qed_mean - pf.qed_mean,
+            _ => 0.0,
+        };
+        let desol = match (ds.admet.get(p.mol_from), ds.admet.get(p.mol_to)) {
+            (Some(af), Some(at)) => at.esol_logs - af.esol_logs,
+            _ => 0.0,
+        };
+        let dsa = match (ds.synth_access.get(p.mol_from), ds.synth_access.get(p.mol_to)) {
+            (Some(sf), Some(st)) => st.sa_score - sf.sa_score,
+            _ => 0.0,
+        };
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{:+.3},{:+.3},{:+.2},{:+.3},{:+.4},{:+.3},{:+.3}",
+            csv_escape(fid),
+            csv_escape(fname),
+            csv_escape(tid),
+            csv_escape(tname),
+            csv_escape(&p.target),
+            csv_escape(p.kind.label()),
+            csv_escape(&p.transform),
+            csv_escape(&p.core_label),
+            p.delta_pact,
+            p.delta_clogp,
+            p.delta_tpsa,
+            p.delta_lle,
+            dqed,
+            desol,
+            dsa,
+        );
+    }
+    out
+}
+
+/// Export aggregated MMP Transform Rules to RFC 4180 CSV.
+pub fn export_mmp_transforms_csv(summaries: &[MmpTransformSummary]) -> String {
+    let mut out = String::from(
+        "mode,transform,pair_count,target_count,targets,mean_delta_pact,std_delta_pact,min_delta_pact,max_delta_pact,mean_delta_clogp,mean_delta_tpsa,mean_delta_lle,mean_delta_qed,mean_delta_esol,mean_delta_sa,potency_gain_rate_pct,lle_gain_rate_pct,examples\n",
+    );
+    for s in summaries {
+        let targets_joined = s.targets.join(";");
+        let examples_joined = s.example_pairs.join(" | ");
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{:+.3},{:.3},{:+.3},{:+.3},{:+.3},{:+.2},{:+.3},{:+.4},{:+.3},{:+.3},{:.1},{:.1},{}",
+            csv_escape(s.kind.label()),
+            csv_escape(&s.transform),
+            s.pair_count,
+            s.target_count,
+            csv_escape(&targets_joined),
+            s.mean_delta_pact,
+            s.std_delta_pact,
+            s.min_delta_pact,
+            s.max_delta_pact,
+            s.mean_delta_clogp,
+            s.mean_delta_tpsa,
+            s.mean_delta_lle,
+            s.mean_delta_qed,
+            s.mean_delta_esol,
+            s.mean_delta_sa,
+            s.potency_gain_rate_pct,
+            s.lle_gain_rate_pct,
+            csv_escape(&examples_joined),
+        );
+    }
+    out
+}
+
+/// Export both individual MMPs and aggregated Transform Rule statistics to RFC 8259 JSON.
+pub fn export_mmp_transforms_json(
+    ds: &DatasetAnalysis,
+    summaries: &[MmpTransformSummary],
+) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"total_compounds\": {},", ds.mols.len());
+    let _ = writeln!(out, "  \"total_mmps\": {},", ds.mmps.len());
+    let _ = writeln!(out, "  \"unique_transforms\": {},", summaries.len());
+    out.push_str("  \"transform_rules\": [\n");
+    for (idx, s) in summaries.iter().enumerate() {
+        let comma = if idx + 1 < summaries.len() { "," } else { "" };
+        out.push_str("    {\n");
+        let _ = writeln!(out, "      \"mode\": \"{}\",", json_escape(s.kind.label()));
+        let _ = writeln!(
+            out,
+            "      \"transform\": \"{}\",",
+            json_escape(&s.transform)
+        );
+        let _ = writeln!(out, "      \"pair_count\": {},", s.pair_count);
+        let _ = writeln!(out, "      \"target_count\": {},", s.target_count);
+        let _ = writeln!(out, "      \"mean_delta_pact\": {:.4},", s.mean_delta_pact);
+        let _ = writeln!(out, "      \"std_delta_pact\": {:.4},", s.std_delta_pact);
+        let _ = writeln!(out, "      \"min_delta_pact\": {:.4},", s.min_delta_pact);
+        let _ = writeln!(out, "      \"max_delta_pact\": {:.4},", s.max_delta_pact);
+        let _ = writeln!(out, "      \"mean_delta_clogp\": {:.4},", s.mean_delta_clogp);
+        let _ = writeln!(out, "      \"mean_delta_tpsa\": {:.3},", s.mean_delta_tpsa);
+        let _ = writeln!(out, "      \"mean_delta_lle\": {:.4},", s.mean_delta_lle);
+        let _ = writeln!(out, "      \"mean_delta_qed\": {:.4},", s.mean_delta_qed);
+        let _ = writeln!(out, "      \"mean_delta_esol\": {:.4},", s.mean_delta_esol);
+        let _ = writeln!(out, "      \"mean_delta_sa\": {:.4},", s.mean_delta_sa);
+        let _ = writeln!(
+            out,
+            "      \"potency_gain_rate_pct\": {:.2},",
+            s.potency_gain_rate_pct
+        );
+        let _ = writeln!(
+            out,
+            "      \"lle_gain_rate_pct\": {:.2}",
+            s.lle_gain_rate_pct
+        );
+        let _ = writeln!(out, "    }}{comma}");
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{load_benchmark_26, parse_smiles};
+
+    #[test]
+    fn test_mmp_transform_aggregation_and_exports() {
+        let mols = load_benchmark_26();
+        let ds = DatasetAnalysis::from_molecules(mols, 0.30, 6.0);
+        assert!(!ds.mmps.is_empty());
+
+        let summaries = aggregate_mmp_transforms(&ds);
+        assert!(!summaries.is_empty());
+        let total_pairs: usize = summaries.iter().map(|s| s.pair_count).sum();
+        assert_eq!(total_pairs, ds.mmps.len());
+
+        let pairs_csv = export_mmps_csv(&ds);
+        assert_eq!(pairs_csv.lines().count(), ds.mmps.len() + 1);
+
+        let rules_csv = export_mmp_transforms_csv(&summaries);
+        assert_eq!(rules_csv.lines().count(), summaries.len() + 1);
+
+        let rules_json = export_mmp_transforms_json(&ds, &summaries);
+        assert!(rules_json.contains("\"unique_transforms\""));
+        assert!(rules_json.contains("\"transform_rules\""));
+    }
+
+    #[test]
+    fn test_mmp_transform_aggregation_recurring_h_to_methyl_rule() {
+        let mut a1 = parse_smiles("c1ccccc1N").expect("valid");
+        a1.id = "A1".to_string();
+        a1.name = "Aniline-1".to_string();
+        a1.target = "T1".to_string();
+        a1.pact = 6.0;
+
+        let mut a2 = parse_smiles("Cc1ccccc1N").expect("valid");
+        a2.id = "A2".to_string();
+        a2.name = "Toluidine-1".to_string();
+        a2.target = "T1".to_string();
+        a2.pact = 7.2;
+
+        let mut b1 = parse_smiles("Nc1ccc(O)cc1").expect("valid");
+        b1.id = "B1".to_string();
+        b1.name = "Aminophenol-1".to_string();
+        b1.target = "T2".to_string();
+        b1.pact = 5.5;
+
+        let mut b2 = parse_smiles("Cc1cc(O)ccc1N").expect("valid");
+        b2.id = "B2".to_string();
+        b2.name = "Methylaminophenol-1".to_string();
+        b2.target = "T2".to_string();
+        b2.pact = 6.5;
+
+        let ds = DatasetAnalysis::from_molecules(vec![a1, a2, b1, b2], 0.30, 6.0);
+        let summaries = aggregate_mmp_transforms(&ds);
+        let h_to_ch3 = summaries
+            .iter()
+            .find(|s| s.transform == "*[H] >> *[CH3]")
+            .expect("expected *[H] >> *[CH3] rule across 2 targets");
+        assert_eq!(h_to_ch3.pair_count, 2);
+        assert_eq!(h_to_ch3.target_count, 2);
+        assert!((h_to_ch3.mean_delta_pact - 1.1).abs() < 1e-6);
+        assert!((h_to_ch3.potency_gain_rate_pct - 100.0).abs() < 1e-6);
     }
 }

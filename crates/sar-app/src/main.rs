@@ -78,6 +78,8 @@ use sar_core::{
     LibraryPreFilterMode, LibrarySynthesisMode, ParallelLibConfig, CURATED_LIBRARY_SCHEMES,
     export_pareto_frontier_csv, export_pareto_frontier_json, rank_pareto_frontier,
     ParetoObjectiveProfile,
+    aggregate_mmp_transforms, export_mmp_transforms_csv, export_mmp_transforms_json,
+    export_mmps_csv,
     analyze_binding_pocket, curated_pocket_pdb_text, export_pocket_complementarity_csv, fetch_rcsb_pdb_text,
     format_pocket_poses_sdf, parse_pdb_structure, score_ligand_in_pocket, screen_dataset_against_pocket,
     CURATED_PDB_POCKETS, evolve_de_novo_molecules, export_de_novo_candidates_csv, format_de_novo_3d_sdf,
@@ -1232,12 +1234,21 @@ enum Commands {
         #[arg(long, default_value_t = 15)]
         top: usize,
     },
-    /// Discover Hussain-Rea Matched Molecular Pairs (`MMP`) and bioisosteric core hops.
+    /// Discover Hussain-Rea Matched Molecular Pairs (`MMP`), recurring transform statistics, and bioisosteric core hops.
     Mmp {
         #[arg(short, long)]
         input: Option<PathBuf>,
         #[arg(long, default_value_t = 20)]
         top: usize,
+        /// Print aggregated recurring MMP transform rules (mean ΔpAct, ΔcLogP, ΔLLE, ΔQED, hit-rate%).
+        #[arg(long, default_value_t = false)]
+        transforms: bool,
+        /// Optional RFC 4180 `.csv` output path (pairs, or transform rules when `--transforms` is set).
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+        /// Optional RFC 8259 `.json` output path for aggregated MMP transform statistics.
+        #[arg(long)]
+        export_json: Option<PathBuf>,
     },
     /// Render a 2D skeletal publication `.svg` vector diagram with optional SMARTS highlighting.
     ExportSvg {
@@ -6001,17 +6012,70 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                 );
             }
         }
-        Commands::Mmp { input, top } => {
+        Commands::Mmp {
+            input,
+            top,
+            transforms,
+            export_csv,
+            export_json,
+        } => {
             let ds = load_dataset_or_project(input.as_ref(), 0.30, 6.0);
-            for m in ds.mmps.iter().take(top) {
+            let summaries = aggregate_mmp_transforms(&ds);
+            if transforms {
                 println!(
-                    "{} -> {} [{}]: d_pAct {:+.2}, d_LogP {:+.2}",
-                    ds.mols[m.mol_from].name,
-                    ds.mols[m.mol_to].name,
-                    m.transform,
-                    m.delta_pact,
-                    m.delta_clogp
+                    "=== SAR-Atlas MMP Transform Rules ({} pairs | {} unique transforms) ===",
+                    ds.mmps.len(),
+                    summaries.len()
                 );
+                println!(
+                    "{:<16} {:<26} {:>5} {:>4} {:>8} {:>8} {:>8} {:>7}",
+                    "MODE", "TRANSFORM", "PAIRS", "TGTS", "d_pAct", "d_LogP", "d_LLE", "GAIN%"
+                );
+                for s in summaries.iter().take(top) {
+                    println!(
+                        "{:<16} {:<26} {:>5} {:>4} {:>+8.2} {:>+8.2} {:>+8.2} {:>6.1}%",
+                        s.kind.label(),
+                        s.transform,
+                        s.pair_count,
+                        s.target_count,
+                        s.mean_delta_pact,
+                        s.mean_delta_clogp,
+                        s.mean_delta_lle,
+                        s.potency_gain_rate_pct
+                    );
+                }
+            } else {
+                for m in ds.mmps.iter().take(top) {
+                    println!(
+                        "{} -> {} [{}]: d_pAct {:+.2}, d_LogP {:+.2}, d_LLE {:+.2}",
+                        ds.mols[m.mol_from].name,
+                        ds.mols[m.mol_to].name,
+                        m.transform,
+                        m.delta_pact,
+                        m.delta_clogp,
+                        m.delta_lle
+                    );
+                }
+            }
+            if let Some(ref cp) = export_csv {
+                let csv = if transforms {
+                    export_mmp_transforms_csv(&summaries)
+                } else {
+                    export_mmps_csv(&ds)
+                };
+                if let Err(e) = std::fs::write(cp, csv) {
+                    eprintln!("Failed to write MMP CSV {}: {e}", cp.display());
+                    std::process::exit(1);
+                }
+                println!("Wrote MMP CSV -> {}", cp.display());
+            }
+            if let Some(ref jp) = export_json {
+                let json = export_mmp_transforms_json(&ds, &summaries);
+                if let Err(e) = std::fs::write(jp, json) {
+                    eprintln!("Failed to write MMP JSON {}: {e}", jp.display());
+                    std::process::exit(1);
+                }
+                println!("Wrote MMP transform JSON -> {}", jp.display());
             }
         }
         Commands::ExportSvg {
@@ -6499,5 +6563,42 @@ $$$$
             "No benchmark analogs may be injected: {:?}",
             rep.nodes.iter().map(|nd| &nd.compound_id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn cli_parses_mmp_transforms_and_exports() {
+        let parsed = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "sar-atlas",
+                    "mmp",
+                    "--transforms",
+                    "--top",
+                    "12",
+                    "--export-csv",
+                    "mmp_rules.csv",
+                    "--export-json",
+                    "mmp_rules.json",
+                ])
+                .expect("MMP CLI parse must succeed");
+                match cli.command {
+                    Some(Commands::Mmp {
+                        top,
+                        transforms,
+                        export_csv,
+                        export_json,
+                        ..
+                    }) => (top, transforms, export_csv, export_json),
+                    _ => panic!("Expected Commands::Mmp"),
+                }
+            })
+            .expect("spawn CLI parse thread")
+            .join()
+            .expect("CLI parse thread panicked");
+        assert_eq!(parsed.0, 12);
+        assert!(parsed.1);
+        assert_eq!(parsed.2, Some(PathBuf::from("mmp_rules.csv")));
+        assert_eq!(parsed.3, Some(PathBuf::from("mmp_rules.json")));
     }
 }

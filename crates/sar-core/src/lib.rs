@@ -236,7 +236,11 @@ pub use mcs::{
     detect_and_align_series_mcs, export_series_mcs_csv, find_pairwise_mcs, solve_2d_procrustes,
     AlignedSeriesMember, McsAtomMatchMode, McsConfig, PairwiseMcsResult, SeriesMcsAlignment,
 };
-pub use mmp::{discover_mmps, MatchedMolecularPair, MmpKind};
+pub use mmp::{
+    aggregate_mmp_transforms, discover_mmps, export_mmp_transforms_csv,
+    export_mmp_transforms_json, export_mmps_csv, MatchedMolecularPair, MmpKind,
+    MmpTransformSummary,
+};
 pub use mol::{Atom, Bond, BondOrder, Element, Hybridization, Molecule};
 pub use mol_io::{
     format_sdf_dataset, format_sdf_record, parse_delimited_dataset, parse_sdf_dataset,
