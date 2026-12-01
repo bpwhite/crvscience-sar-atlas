@@ -283,10 +283,12 @@ pub use pocket_cavity::{
     ReceptorPharmacophorePoint, WaterThermodynamicRole, CURATED_PDB_POCKETS,
 };
 pub use pbpk_oral::{
-    export_dataset_pbpk_csv, export_pbpk_timecourse_csv, simulate_oral_pbpk,
-    summarize_dataset_oral_pbpk, CnsDeliveryClass, DosingRegimen, OralPbpkReport,
-    OrganPartitionEntry, PbpkDatasetRow, PbpkDosingConfig, PrandialState, HUMAN_BW_KG,
-    PBPK_TIME_POINTS,
+    estimate_herg_ic50_nm, export_dataset_pbpk_csv, export_dose_projection_csv,
+    export_dose_projection_json, export_pbpk_timecourse_csv, project_human_efficacious_dose,
+    simulate_oral_pbpk, summarize_dataset_dose_projections, summarize_dataset_oral_pbpk,
+    ClinicalDosingTier, CnsDeliveryClass, DoseProjectionConfig, DoseProjectionRow, DosingRegimen,
+    OralPbpkReport, OrganPartitionEntry, PbpkDatasetRow, PbpkDosingConfig, PrandialState,
+    TherapeuticTargetCompartment, HUMAN_BW_KG, PBPK_TIME_POINTS,
 };
 pub use project_store::{
     load_project_auto, load_project_from_sqlite_conn, load_project_sqlite, save_project_auto,

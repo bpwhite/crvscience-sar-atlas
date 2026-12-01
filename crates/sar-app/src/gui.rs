@@ -112,8 +112,10 @@ use sar_core::{
     CampaignTargetProfile, LeadCampaignDossier, DOSSIER_PILLAR_LABELS, analyze_covalent_warheads_and_swaps,
     analyze_cyp_metabolism, analyze_pka_and_protomers, bondi_vdw_radius, build_curated_prodrug_parent,
     build_curated_ro3_seed_molecule, design_macrocycles, design_prodrugs, export_dataset_pbpk_csv,
-    export_grown_fragments_csv, export_macrocycles_csv, export_pbpk_timecourse_csv, export_prodrugs_csv,
-    format_prodrugs_sdf, simulate_oral_pbpk, summarize_dataset_oral_pbpk, export_metabolites_csv,
+    export_dose_projection_csv, export_dose_projection_json, export_grown_fragments_csv,
+    export_macrocycles_csv, export_pbpk_timecourse_csv, export_prodrugs_csv, format_prodrugs_sdf,
+    project_human_efficacious_dose, simulate_oral_pbpk, summarize_dataset_dose_projections,
+    summarize_dataset_oral_pbpk, export_metabolites_csv,
     format_grown_fragments_sdf, format_macrocycles_3d_sdf, grow_fragment_along_vector,
     build_chem_heatmap_rgba_and_scalar,
     compile_smarts, design_protac_series, export_protac_candidates_csv, export_warhead_swaps_csv,
@@ -136,6 +138,7 @@ use sar_core::{
     GrowthPocketRole, IonSiteKind, IonizableSite, MacroClosureReaction, MacrocycleCandidate,
     DosingRegimen, MacrocycleDesignReport, MaskableHandle, OralPbpkReport, PbpkDatasetRow,
     PbpkDosingConfig, PrandialState, ProdrugCandidate, ProdrugDesignReport, PromoietyFamily,
+    DoseProjectionConfig, DoseProjectionRow, TherapeuticTargetCompartment,
     CURATED_PRODRUG_PARENTS, CURATED_RO3_SEEDS, PBPK_TIME_POINTS, PRODRUG_TIME_GRID_LEN, MetabolismPhase,
     MetaboliteSpecies, SmartCypSite, Overlay3dHit, PhysiologicalChargeSummary, PkaProtomerReport,
     PoiExitVector, ProtacCandidate, ProtacDesignReport, RingTemplate, RocsColorAtom, SarProjectWorkspace,
@@ -888,6 +891,12 @@ pub struct SarAtlasGuiApp {
     pbpk_dataset_rows: Vec<PbpkDatasetRow>,
     pbpk_export_curve_buf: String,
     pbpk_export_ds_buf: String,
+    pbpk_show_dose_proj: bool,
+    pbpk_target_ro_pct: f32,
+    pbpk_target_compartment: TherapeuticTargetCompartment,
+    pbpk_dose_proj_cached_key: String,
+    pbpk_dose_proj_rows: Vec<DoseProjectionRow>,
+    pbpk_export_dose_json_buf: String,
 
     // Cross-Module Lead Scorecard & Standalone HTML/SVG Dossier Studio state
     dossier_use_sketcher_mol: bool,
@@ -1468,6 +1477,12 @@ impl SarAtlasGuiApp {
             pbpk_dataset_rows: Vec::new(),
             pbpk_export_curve_buf: "pbpk_plasma_brain_curve_v190.csv".to_string(),
             pbpk_export_ds_buf: "pbpk_dataset_kpuu_summary.csv".to_string(),
+            pbpk_show_dose_proj: false,
+            pbpk_target_ro_pct: 50.0,
+            pbpk_target_compartment: TherapeuticTargetCompartment::AutoFromTargetOrCns,
+            pbpk_dose_proj_cached_key: String::new(),
+            pbpk_dose_proj_rows: Vec::new(),
+            pbpk_export_dose_json_buf: "pbpk_human_med_herg_projection.json".to_string(),
             dossier_use_sketcher_mol: false,
             dossier_profile: CampaignTargetProfile::OralPeripheral,
             dossier_top_n_html: 3,
@@ -16580,6 +16595,76 @@ impl SarAtlasGuiApp {
             }
         });
 
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.pbpk_show_dose_proj,
+                RichText::new("Human MED & hERG Safety Projection (IVIVE)").strong(),
+            );
+            if self.pbpk_show_dose_proj {
+                ui.separator();
+                ui.label("Trough RO%:");
+                ui.add(
+                    egui::Slider::new(&mut self.pbpk_target_ro_pct, 25.0..=90.0)
+                        .suffix("%")
+                        .fixed_decimals(0),
+                );
+                egui::ComboBox::from_id_salt("pbpk_comp_combo")
+                    .selected_text(self.pbpk_target_compartment.label())
+                    .show_ui(ui, |ui| {
+                        for comp in [
+                            TherapeuticTargetCompartment::AutoFromTargetOrCns,
+                            TherapeuticTargetCompartment::PlasmaPeripheral,
+                            TherapeuticTargetCompartment::BrainIsfCns,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.pbpk_target_compartment,
+                                comp,
+                                comp.label(),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pbpk_export_dose_json_buf)
+                        .desired_width(175.0),
+                );
+                if ui.small_button("Export MED CSV").clicked()
+                    && !self.pbpk_dose_proj_rows.is_empty()
+                {
+                    let base = self.pbpk_export_dose_json_buf.trim();
+                    let csv_path = if base.ends_with(".json") {
+                        format!("{}.csv", base.trim_end_matches(".json"))
+                    } else {
+                        format!("{base}.csv")
+                    };
+                    let csv = export_dose_projection_csv(&self.pbpk_dose_proj_rows);
+                    match std::fs::write(&csv_path, csv) {
+                        Ok(_) => {
+                            self.status_banner = format!(
+                                "Exported Human MED & hERG safety CSV ({} rows) -> {csv_path}",
+                                self.pbpk_dose_proj_rows.len()
+                            );
+                        }
+                        Err(e) => self.status_banner = format!("MED CSV export error: {e}"),
+                    }
+                }
+                if ui.small_button("Export MED JSON").clicked()
+                    && !self.pbpk_dose_proj_rows.is_empty()
+                {
+                    let out = self.pbpk_export_dose_json_buf.trim().to_string();
+                    let json = export_dose_projection_json(&self.pbpk_dose_proj_rows);
+                    match std::fs::write(&out, json) {
+                        Ok(_) => {
+                            self.status_banner = format!(
+                                "Exported Human MED & hERG safety JSON ({} rows) -> {out}",
+                                self.pbpk_dose_proj_rows.len()
+                            );
+                        }
+                        Err(e) => self.status_banner = format!("MED JSON export error: {e}"),
+                    }
+                }
+            }
+        });
+
         let cfg = PbpkDosingConfig {
             dose_mg: self.pbpk_dose_mg as f64,
             regimen: self.pbpk_regimen,
@@ -16616,6 +16701,28 @@ impl SarAtlasGuiApp {
             self.pbpk_dataset_rows =
                 summarize_dataset_oral_pbpk(&camp_ds.mols, self.pbpk_dose_mg as f64);
             self.pbpk_dataset_cached_key = ds_key;
+        }
+
+        let dp_cfg = DoseProjectionConfig {
+            target_ro_trough_pct: self.pbpk_target_ro_pct as f64,
+            prandial: self.pbpk_prandial,
+            inhibit_bbb_efflux: self.pbpk_inhibit_bbb_efflux,
+            target_compartment: self.pbpk_target_compartment,
+        };
+        if self.pbpk_show_dose_proj {
+            let dp_key = format!(
+                "dp_len={}|tf={}|ro={:.0}|{:?}|{:?}|{}",
+                camp_ds.mols.len(),
+                self.target_filter,
+                dp_cfg.target_ro_trough_pct,
+                dp_cfg.prandial,
+                dp_cfg.target_compartment,
+                dp_cfg.inhibit_bbb_efflux
+            );
+            if self.pbpk_dose_proj_cached_key != dp_key {
+                self.pbpk_dose_proj_rows = summarize_dataset_dose_projections(&camp_ds.mols, dp_cfg);
+                self.pbpk_dose_proj_cached_key = dp_key;
+            }
         }
 
         let Some(rep) = self.pbpk_report.clone() else {
@@ -16862,6 +16969,119 @@ impl SarAtlasGuiApp {
                                 });
                         });
                 });
+
+                if self.pbpk_show_dose_proj && !self.pbpk_dose_proj_rows.is_empty() {
+                    ui.add_space(6.0);
+                    let active_dp = if self.pbpk_use_sketcher_mol {
+                        project_human_efficacious_dose(&target_mol, 0, dp_cfg)
+                    } else {
+                        self.pbpk_dose_proj_rows
+                            .iter()
+                            .find(|r| r.id == target_mol.id)
+                            .cloned()
+                            .unwrap_or_else(|| project_human_efficacious_dose(&target_mol, 0, dp_cfg))
+                    };
+                    let [tr, tg, tb] = active_dp.tier.rgb();
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "4. Human Efficacious Dose Projection (MED @ {:.0}% Trough RO | Target: {})",
+                                    active_dp.target_ro_trough_pct, active_dp.compartment_label
+                                ))
+                                .strong()
+                                .size(13.5)
+                                .color(Color32::from_rgb(56, 189, 248)),
+                            );
+                            ui.separator();
+                            ui.colored_label(
+                                Color32::from_rgb(tr, tg, tb),
+                                RichText::new(format!(
+                                    "Active {}: Rec {} {:.1} mg/day | Do = {:.2} | hERG Margin = {:.1}x ({})",
+                                    active_dp.name,
+                                    active_dp.recommended_regimen,
+                                    active_dp.recommended_daily_dose_mg,
+                                    active_dp.dose_number_do,
+                                    active_dp.herg_safety_margin_fold,
+                                    active_dp.tier.short_label()
+                                ))
+                                .strong(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("pbpk_dose_proj_hscroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("pbpk_dose_proj_grid")
+                                    .num_columns(11)
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for hdr in [
+                                            "ID",
+                                            "Name",
+                                            "Compartment",
+                                            "Target Cu,trough",
+                                            "QD MED (mg)",
+                                            "BID MED (mg/d)",
+                                            "Rec Regimen",
+                                            "Amidon Do",
+                                            "Est hERG IC50",
+                                            "hERG Margin",
+                                            "Clinical Tier",
+                                        ] {
+                                            ui.label(RichText::new(hdr).strong().size(11.3));
+                                        }
+                                        ui.end_row();
+                                        for r in &self.pbpk_dose_proj_rows {
+                                            let [cr, cg, cb] = r.tier.rgb();
+                                            let is_sel = !self.pbpk_use_sketcher_mol
+                                                && self.is_active_lead_id(&r.id);
+                                            if ui
+                                                .selectable_label(
+                                                    is_sel,
+                                                    RichText::new(&r.id).monospace(),
+                                                )
+                                                .clicked()
+                                            {
+                                                select_ds_mol = Some((r.id.clone(), r.mol_idx));
+                                            }
+                                            ui.label(RichText::new(&r.name).strong());
+                                            ui.monospace(&r.compartment_label);
+                                            ui.monospace(format!("{:.2} nM", r.target_c_trough_u_nm));
+                                            ui.monospace(
+                                                r.med_qd_mg
+                                                    .map(|v| format!("{v:.1}"))
+                                                    .unwrap_or_else(|| ">1000".to_string()),
+                                            );
+                                            ui.monospace(
+                                                r.med_bid_total_mg_day
+                                                    .map(|v| format!("{v:.1}"))
+                                                    .unwrap_or_else(|| ">1000".to_string()),
+                                            );
+                                            ui.monospace(format!(
+                                                "{} ({:.1} mg/d)",
+                                                r.recommended_regimen, r.recommended_daily_dose_mg
+                                            ));
+                                            ui.monospace(format!("{:.2}", r.dose_number_do));
+                                            ui.monospace(format!(
+                                                "{:.0} nM",
+                                                r.estimated_herg_ic50_nm
+                                            ));
+                                            ui.monospace(format!(
+                                                "{:.1}x",
+                                                r.herg_safety_margin_fold
+                                            ));
+                                            ui.colored_label(
+                                                Color32::from_rgb(cr, cg, cb),
+                                                RichText::new(r.tier.short_label()).strong(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
+                }
             });
 
         if let Some((id, mi)) = select_ds_mol {
@@ -18352,6 +18572,7 @@ impl SarAtlasGuiApp {
             ToggleFilters,
             ToggleParetoOnly,
             LoadBenchmark26,
+            ProjectHumanDoseMed,
         }
 
         let q = self.cmd_palette_query.trim().to_ascii_lowercase();
@@ -18389,6 +18610,7 @@ impl SarAtlasGuiApp {
             ("filter smarts drawer bar ctrl+f", 74, PaletteEntry::ToggleFilters),
             ("pareto only frontier leads filter rank", 73, PaletteEntry::ToggleParetoOnly),
             ("benchmark 26 reload dataset", 72, PaletteEntry::LoadBenchmark26),
+            ("pbpk med human efficacious dose herg margin projection ivive", 76, PaletteEntry::ProjectHumanDoseMed),
         ] {
             if !tokens.is_empty() && tokens.iter().all(|tk| kw.contains(tk)) {
                 matches.push((sc_base, act));
@@ -18570,6 +18792,17 @@ impl SarAtlasGuiApp {
                                         activate_idx = Some(idx);
                                     }
                                 }
+                                PaletteEntry::ProjectHumanDoseMed => {
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            "[PBPK Action]  Project Human Efficacious Dose (MED QD/BID) & hERG Margin",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate_idx = Some(idx);
+                                    }
+                                }
                             }
                         }
                     });
@@ -18607,6 +18840,14 @@ impl SarAtlasGuiApp {
                             ds,
                             "Loaded 26 literature-grounded benchmark compounds.",
                         );
+                    }
+                    PaletteEntry::ProjectHumanDoseMed => {
+                        self.pbpk_show_dose_proj = true;
+                        self.pbpk_dose_proj_cached_key.clear();
+                        self.navigate_to_tab(WorkbenchTab::OralPbpkAndKpuu);
+                        self.status_banner =
+                            "Enabled IVIVE Human Efficacious Dose (MED) & Redfern hERG safety margin projection."
+                                .to_string();
                     }
                 }
             }

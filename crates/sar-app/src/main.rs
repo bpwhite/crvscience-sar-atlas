@@ -89,9 +89,11 @@ use sar_core::{
     analyze_pka_and_protomers, build_auto_free_wilson_matrix, build_curated_prodrug_parent,
     build_curated_ro3_seed_molecule, compute_kier_flexibility_phi, design_macrocycles, design_prodrugs,
     export_grown_fragments_csv, export_macrocycles_csv, export_metabolites_csv, export_dataset_pbpk_csv,
-    export_pbpk_timecourse_csv, export_prodrugs_csv, format_grown_fragments_sdf, format_macrocycles_3d_sdf,
-    format_prodrugs_sdf, simulate_oral_pbpk, summarize_dataset_oral_pbpk, DosingRegimen, PbpkDosingConfig,
-    PrandialState, grow_fragment_along_vector, summarize_dataset_fragment_efficiency, summarize_dataset_prodrug_opportunities,
+    export_dose_projection_csv, export_dose_projection_json, export_pbpk_timecourse_csv,
+    export_prodrugs_csv, format_grown_fragments_sdf, format_macrocycles_3d_sdf, format_prodrugs_sdf,
+    project_human_efficacious_dose, simulate_oral_pbpk, summarize_dataset_dose_projections,
+    summarize_dataset_oral_pbpk, DoseProjectionConfig, DosingRegimen, PbpkDosingConfig,
+    PrandialState, TherapeuticTargetCompartment, grow_fragment_along_vector, summarize_dataset_fragment_efficiency, summarize_dataset_prodrug_opportunities,
     CURATED_PRODRUG_PARENTS, CURATED_RO3_SEEDS, build_chem_heatmap_rgba, design_protac_series,
     export_protac_candidates_csv, export_warhead_swaps_csv, E3RecruiterKind, compile_smarts,
     compute_2d_coords, evaluate_3d_summary_profile, evaluate_physiological_pka_74, export_3d_overlay_hits_csv,
@@ -842,9 +844,21 @@ enum Commands {
         /// Simulate chemical/genetic `BBB` `P-gp`/`BCRP` efflux inhibition.
         #[arg(long, default_value_t = false)]
         inhibit_efflux: bool,
-        /// Optional `.csv` output path (writes `97`-point `RK4` PK time-course CSV or dataset PBPK summary CSV).
+        /// Solve human Minimal Efficacious Dose (`MED` QD & BID), Amidon `Do`, and Redfern `hERG` safety margins.
+        #[arg(long, default_value_t = false)]
+        dose_proj: bool,
+        /// Desired steady-state trough receptor occupancy (`RO_trough %`, e.g. `50.0` or `80.0`) for `--dose-proj`.
+        #[arg(long, default_value_t = 50.0)]
+        target_ro: f64,
+        /// Biophase target compartment (`auto`, `plasma`, or `brain`) for `--dose-proj`.
+        #[arg(long, default_value = "auto")]
+        compartment: String,
+        /// Optional `.csv` output path (writes `97`-point `RK4` PK time-course CSV, dataset PBPK summary CSV, or dose-projection CSV).
         #[arg(long)]
         export_csv: Option<PathBuf>,
+        /// Optional `.json` output path for structured `--dose-proj` human efficacious dose reports.
+        #[arg(long)]
+        export_json: Option<PathBuf>,
     },
     /// Enumerate solubility- & permeability-masking prodrugs (`ester`, `phosphate`, `carbamate`, `oxazolidinone`, `PEPT1`) and `CES1`/`CES2`/`ALP` activation kinetics.
     Prodrug {
@@ -3901,7 +3915,11 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
             regimen,
             fed,
             inhibit_efflux,
+            dose_proj,
+            target_ro,
+            compartment,
             export_csv,
+            export_json,
         } => {
             let t0 = Instant::now();
             let ds = load_dataset_or_project(input.as_ref(), 0.30, 6.0);
@@ -3910,19 +3928,107 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                 "bid" | "q12h" => DosingRegimen::TwiceDailyBid48h,
                 _ => DosingRegimen::SingleDose24h,
             };
+            let prandial = if fed {
+                PrandialState::FedBileMicelles
+            } else {
+                PrandialState::Fasted
+            };
+            let comp_enum = match compartment.trim().to_ascii_lowercase().as_str() {
+                "plasma" | "periph" | "peripheral" => TherapeuticTargetCompartment::PlasmaPeripheral,
+                "brain" | "cns" | "isf" => TherapeuticTargetCompartment::BrainIsfCns,
+                _ => TherapeuticTargetCompartment::AutoFromTargetOrCns,
+            };
+            let dp_cfg = DoseProjectionConfig {
+                target_ro_trough_pct: target_ro,
+                prandial,
+                inhibit_bbb_efflux: inhibit_efflux,
+                target_compartment: comp_enum,
+            };
             let cfg = PbpkDosingConfig {
                 dose_mg,
                 regimen: reg_enum,
-                prandial: if fed {
-                    PrandialState::FedBileMicelles
-                } else {
-                    PrandialState::Fasted
-                },
+                prandial,
                 inhibit_bbb_efflux: inhibit_efflux,
                 ..PbpkDosingConfig::default()
             };
 
-            if smiles.is_some() || id.is_some() {
+            if dose_proj {
+                let rows = if smiles.is_some() || id.is_some() {
+                    let target_mol = if let Some(ref smi) = smiles {
+                        let mut m = parse_smiles(smi).unwrap_or_else(|e| {
+                            eprintln!("Invalid SMILES '{smi}': {e}");
+                            std::process::exit(1);
+                        });
+                        m.id = "CLI-PBPK".to_string();
+                        m.name = "Query-Compound".to_string();
+                        m.target = "Target".to_string();
+                        m.metric = "IC50".to_string();
+                        m.raw_nm = 10.0;
+                        m.pact = 8.0;
+                        m.smiles = molecule_to_smiles(&m);
+                        compute_2d_coords(&mut m);
+                        m
+                    } else {
+                        let key = id.as_deref().unwrap_or("CHEMBL54");
+                        ds.mols
+                            .iter()
+                            .find(|m| {
+                                m.id.eq_ignore_ascii_case(key) || m.name.eq_ignore_ascii_case(key)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                eprintln!("Compound '{key}' not found in dataset.");
+                                std::process::exit(1);
+                            })
+                    };
+                    vec![project_human_efficacious_dose(&target_mol, 0, dp_cfg)]
+                } else {
+                    summarize_dataset_dose_projections(&ds.mols, dp_cfg)
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "=== SAR-Atlas v3.8.0 Human Efficacious Dose Projection (MED QD/BID, Amidon Do & Redfern hERG Margin | RO_trough = {:.0}% | {ms:.2} ms) ===",
+                    target_ro.clamp(10.0, 95.0)
+                );
+                for r in &rows {
+                    let qd_s = r
+                        .med_qd_mg
+                        .map(|v| format!("{v:>6.1}"))
+                        .unwrap_or_else(|| " >1000".to_string());
+                    let bid_s = r
+                        .med_bid_total_mg_day
+                        .map(|v| format!("{v:>6.1}"))
+                        .unwrap_or_else(|| " >1000".to_string());
+                    println!(
+                        "  {:<12} {:<18} | {:<15} | IC50 {:>6.1} nM | QD {qd_s} mg | BID {bid_s} mg/d | Rec {:<3} {:>6.1} mg/d | Do {:>4.2} | hERG {:>6.1}x | {}",
+                        r.id,
+                        r.name,
+                        r.compartment_label,
+                        r.target_ic50_nm,
+                        r.recommended_regimen,
+                        r.recommended_daily_dose_mg,
+                        r.dose_number_do,
+                        r.herg_safety_margin_fold,
+                        r.tier.short_label()
+                    );
+                }
+                if let Some(ref out_csv) = export_csv {
+                    let csv = export_dose_projection_csv(&rows);
+                    if let Err(e) = std::fs::write(out_csv, csv) {
+                        eprintln!("Failed to write dose projection CSV: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Wrote Human MED & hERG safety CSV -> {}", out_csv.display());
+                }
+                if let Some(ref out_json) = export_json {
+                    let json = export_dose_projection_json(&rows);
+                    if let Err(e) = std::fs::write(out_json, json) {
+                        eprintln!("Failed to write dose projection JSON: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Wrote Human MED & hERG safety JSON -> {}", out_json.display());
+                }
+            } else if smiles.is_some() || id.is_some() {
                 let target_mol = if let Some(ref smi) = smiles {
                     let mut m = parse_smiles(smi).unwrap_or_else(|e| {
                         eprintln!("Invalid SMILES '{smi}': {e}");
@@ -6600,5 +6706,46 @@ $$$$
         assert!(parsed.1);
         assert_eq!(parsed.2, Some(PathBuf::from("mmp_rules.csv")));
         assert_eq!(parsed.3, Some(PathBuf::from("mmp_rules.json")));
+    }
+
+    #[test]
+    fn cli_parses_pbpk_dose_proj_and_exports() {
+        let parsed = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "sar-atlas",
+                    "pbpk",
+                    "--dose-proj",
+                    "--target-ro",
+                    "80",
+                    "--compartment",
+                    "brain",
+                    "--export-csv",
+                    "med_proj.csv",
+                    "--export-json",
+                    "med_proj.json",
+                ])
+                .expect("PBPK dose-proj CLI parse must succeed");
+                match cli.command {
+                    Some(Commands::Pbpk {
+                        dose_proj,
+                        target_ro,
+                        compartment,
+                        export_csv,
+                        export_json,
+                        ..
+                    }) => (dose_proj, target_ro, compartment, export_csv, export_json),
+                    _ => panic!("Expected Commands::Pbpk"),
+                }
+            })
+            .expect("spawn CLI parse thread")
+            .join()
+            .expect("CLI parse thread panicked");
+        assert!(parsed.0);
+        assert!((parsed.1 - 80.0).abs() < 1e-6);
+        assert_eq!(parsed.2, "brain");
+        assert_eq!(parsed.3, Some(PathBuf::from("med_proj.csv")));
+        assert_eq!(parsed.4, Some(PathBuf::from("med_proj.json")));
     }
 }

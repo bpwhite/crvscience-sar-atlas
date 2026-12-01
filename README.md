@@ -33,8 +33,11 @@
 ## Quick Start & CLI Usage
 
 ```bash
-# Run all 77 offline unit and integration tests across sar-core and sar-app
+# Run all 79 offline unit and integration tests across sar-core and sar-app
 cargo test --workspace --release
+
+# Project human Minimal Efficacious Dose (MED QD/BID), Amidon Do, & Redfern hERG safety margins
+cargo run --release -- pbpk --dose-proj --target-ro 50 --compartment auto --export-csv med_proj.csv --export-json med_proj.json
 
 # Aggregate recurring Hussain-Rea MMP transform rules (mean ΔpAct/ΔcLogP/ΔLLE/ΔQED) and export CSV/JSON
 cargo run --release -- mmp --transforms --top 20 --export-csv mmp_transform_rules.csv --export-json mmp_transform_rules.json
@@ -128,7 +131,8 @@ See [`CITATION.cff`](CITATION.cff) for machine-readable BibTeX/CFF metadata, [`d
 
 ## Verification & Validation Telemetry
 
-- **Workspace Suite**: `cargo test --workspace --release` (`77 passed; 0 failed`: `64` `sar-core` unit tests, `3` `headless_validation` benchmarks, `10` `sar-app` unit/GUI tests).
+- **Workspace Suite**: `cargo test --workspace --release` (`79 passed; 0 failed`: `65` `sar-core` unit tests, `3` `headless_validation` benchmarks, `11` `sar-app` unit/GUI tests).
+- **Human Efficacious Dose & Redfern hERG Projection (`pbpk_oral.rs`, `Oral PBPK` & `Ctrl+K`)**: `project_human_efficacious_dose` and `summarize_dataset_dose_projections` solve nonlinear `QD` / `BID` Minimal Efficacious Doses (`MED` @ configurable trough `RO%` across Plasma or Brain ISF), Amidon Dose Number `Do`, and Redfern `hERG` unbound safety margins with CLI (`pbpk --dose-proj --target-ro --compartment --export-csv --export-json`), GUI panel/table, and `Ctrl+K` projection action.
 - **MMP Transform Aggregation (`mmp.rs`, `MatchedPairs` & `Ctrl+K`)**: `aggregate_mmp_transforms` groups recurring R-group and core bioisostere rules across targets (`mean ± SD` `ΔpAct`, `ΔcLogP`, `ΔLLE`, `ΔQED`, `ΔESOL`, `ΔSA`, potency-gain hit-rate) with CLI (`mmp --transforms --export-csv --export-json`), GUI **Transform Rules** toggle, and `Ctrl+K` Pareto filter toggle.
 - **Oral PBPK Conservation (`pbpk_oral.rs`)**: Closed-system zero-elimination mass across `y[0..=18]` conserves dosed nmol to `< 1e-6` nmol, with brain partitioning `V_u,brain = V_brain / fu_brain` and supersaturated luminal weak-base precipitation above `c_sat_si_nm`.
 - **RBFE & Solvation (`rbfe_network.rs`)**: `solve_bennett_bar` matches exact analytical Shirts-Chodera SE without artificial `+0.002` floor bias (`1e-12` floor only), and Born solvation scales as `1 / r_eff`.

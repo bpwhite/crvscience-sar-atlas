@@ -37,12 +37,14 @@
 //!   Coefficient, `Kp,uu,brain`": `https://pmc.ncbi.nlm.nih.gov/articles/PMC9246790/`) & Physics-Based
 //!   `Kp,uu,brain` Prediction (`https://pmc.ncbi.nlm.nih.gov/articles/PMC10828645/`)
 
-use crate::admet::evaluate_admet;
+use crate::admet::{evaluate_admet, HergRisk};
 use crate::alerts::scan_structural_alerts;
 use crate::cyp_metabolism::analyze_cyp_metabolism;
 use crate::mol::{Element, Molecule};
-use crate::physchem::evaluate_physchem;
-use crate::pka_protomer::{evaluate_physiological_pka_74, ChargeClass74};
+use crate::physchem::{evaluate_physchem, PhyschemProfile};
+use crate::pka_protomer::{
+    evaluate_physiological_pka_74, ChargeClass74, PhysiologicalChargeSummary,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -324,6 +326,119 @@ pub struct PbpkDatasetRow {
     pub cmax_u_plasma_nm: f64,
     pub cmax_u_brain_nm: f64,
     pub peak_ro_brain_pct: f64,
+}
+
+/// Target biophase compartment used to anchor trough target-engagement (`MED`) dose projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TherapeuticTargetCompartment {
+    /// Selects Brain ISF for CNS-annotated targets (`D2`, `5-HT`, `GABA`, `CNS`) or `Kp,uu >= 0.25` & `CNS-MPO >= 4.2`; Plasma otherwise.
+    AutoFromTargetOrCns,
+    /// Unbound plasma (`Cu,plasma`) for peripheral oncology, inflammation, or GPCR targets.
+    PlasmaPeripheral,
+    /// Unbound brain interstitial fluid (`Cu,brain = Kp,uu,brain * Cu,plasma`) for CNS targets.
+    BrainIsfCns,
+}
+
+impl Default for TherapeuticTargetCompartment {
+    fn default() -> Self {
+        Self::AutoFromTargetOrCns
+    }
+}
+
+impl TherapeuticTargetCompartment {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoFromTargetOrCns => "Auto (Target / CNS-MPO)",
+            Self::PlasmaPeripheral => "Plasma Unbound (Peripheral)",
+            Self::BrainIsfCns => "Brain ISF Unbound (CNS)",
+        }
+    }
+}
+
+/// Clinical oral dosing & translational safety-margin feasibility tier at projected `MED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClinicalDosingTier {
+    /// `<= 50 mg/day`, Amidon `Do <= 1.5`, and Redfern `hERG` margin `>= 30x`.
+    Optimal,
+    /// `<= 200 mg/day` and Redfern `hERG` margin `>= 15x`.
+    Feasible,
+    /// `<= 500 mg/day` or moderate `hERG` / dissolution margin (`>= 5x`).
+    HighBurden,
+    /// `> 500 mg/day`, unachievable trough coverage `<= 1000 mg/day`, or `< 5x` `hERG` margin.
+    Challenging,
+}
+
+impl ClinicalDosingTier {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Optimal => "Optimal",
+            Self::Feasible => "Feasible",
+            Self::HighBurden => "High Burden",
+            Self::Challenging => "Challenging",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Optimal => [52, 211, 153],     // Emerald
+            Self::Feasible => [56, 189, 248],    // Sky Blue
+            Self::HighBurden => [251, 191, 36],  // Amber
+            Self::Challenging => [248, 113, 113], // Coral Red
+        }
+    }
+}
+
+/// Configuration for `IVIVE` Human Efficacious Dose (`MED`) & Redfern `hERG` Safety-Margin projection.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct DoseProjectionConfig {
+    /// Desired steady-state trough receptor occupancy (`RO_trough %`, e.g. `50.0` for `C_trough,u >= IC50` or `80.0` for `4*IC50`).
+    pub target_ro_trough_pct: f64,
+    pub prandial: PrandialState,
+    pub inhibit_bbb_efflux: bool,
+    pub target_compartment: TherapeuticTargetCompartment,
+}
+
+impl Default for DoseProjectionConfig {
+    fn default() -> Self {
+        Self {
+            target_ro_trough_pct: 50.0,
+            prandial: PrandialState::Fasted,
+            inhibit_bbb_efflux: false,
+            target_compartment: TherapeuticTargetCompartment::AutoFromTargetOrCns,
+        }
+    }
+}
+
+/// Projected human oral Minimal Efficacious Dose (`MED` QD & BID), Amidon Dose Number `Do`,
+/// and Redfern `hERG` unbound plasma safety margin for a single candidate molecule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DoseProjectionRow {
+    pub mol_idx: usize,
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub smiles: String,
+    pub target_ic50_nm: f64,
+    pub target_ro_trough_pct: f64,
+    pub target_c_trough_u_nm: f64,
+    pub compartment_label: String,
+    pub kp_uu_brain: f64,
+    pub f_oral_at_50mg_pct: f64,
+    pub t_half_hr: f64,
+    pub luminal_sol_ug_ml: f64,
+    pub med_qd_mg: Option<f64>,
+    pub med_bid_per_dose_mg: Option<f64>,
+    pub med_bid_total_mg_day: Option<f64>,
+    pub recommended_regimen: String,
+    pub recommended_daily_dose_mg: f64,
+    pub f_oral_at_med_pct: f64,
+    pub cmax_u_plasma_at_med_nm: f64,
+    pub cmax_u_brain_at_med_nm: f64,
+    pub cyp3a4_sat_at_med_pct: f64,
+    pub dose_number_do: f64,
+    pub estimated_herg_ic50_nm: f64,
+    pub herg_safety_margin_fold: f64,
+    pub tier: ClinicalDosingTier,
 }
 
 /// Predicts unbound fraction in human plasma (`f_u,plasma`), blood-to-plasma ratio (`R_bp`),
@@ -1250,6 +1365,326 @@ pub fn export_dataset_pbpk_csv(rows: &[PbpkDatasetRow]) -> String {
     out
 }
 
+/// Estimates `hERG` potassium channel `IC50` (nM) from `HergRisk`, `cLogP`, `TPSA`, and `pKa`
+/// (Redfern et al. 2003 / Cavalli pharmacophore susceptibility scaling).
+pub fn estimate_herg_ic50_nm(
+    mol: &Molecule,
+    phys: &PhyschemProfile,
+    pka: &PhysiologicalChargeSummary,
+) -> f64 {
+    let ad = evaluate_admet(mol, phys);
+    let mut log10_ic50_um = 2.35 - 0.36 * phys.clogp.clamp(-1.0, 6.0);
+    if let Some(base_pka) = pka.strongest_base_pka {
+        if base_pka >= 6.8 {
+            log10_ic50_um -= 0.85 * ((base_pka - 6.8) / 3.2).clamp(0.0, 1.0);
+        }
+    } else if pka.charge_class == ChargeClass74::Cationic {
+        log10_ic50_um -= 0.65;
+    }
+    if pka.charge_class == ChargeClass74::Anionic {
+        log10_ic50_um += 0.75;
+    }
+    if phys.tpsa > 95.0 {
+        log10_ic50_um += 0.25;
+    }
+    let raw_nm = 10f64.powf(log10_ic50_um) * 1000.0;
+    match ad.herg_risk {
+        HergRisk::High => raw_nm.clamp(50.0, 1_500.0),
+        HergRisk::Moderate => raw_nm.clamp(250.0, 8_000.0),
+        HergRisk::Low => raw_nm.clamp(5_000.0, 200_000.0),
+    }
+}
+
+fn eval_trough_unbound_nm(
+    mol: &Molecule,
+    dose_mg_per_admin: f64,
+    regimen: DosingRegimen,
+    cfg: DoseProjectionConfig,
+    use_brain: bool,
+) -> (OralPbpkReport, f64) {
+    let rep = simulate_oral_pbpk(
+        mol,
+        PbpkDosingConfig {
+            dose_mg: dose_mg_per_admin,
+            regimen,
+            prandial: cfg.prandial,
+            inhibit_bbb_efflux: cfg.inhibit_bbb_efflux,
+            cyp3a4_km_um: None,
+            virtual_pop_n: 0,
+        },
+    );
+    let start_idx = match regimen {
+        DosingRegimen::OnceDailyQd48h => 50usize,  // 25.0..=48.0 h (2nd 24h cycle)
+        DosingRegimen::TwiceDailyBid48h => 74usize, // 37.0..=48.0 h (4th 12h cycle)
+        DosingRegimen::SingleDose24h => 50usize,
+    };
+    let series = if use_brain {
+        &rep.c_unbound_brain_nm
+    } else {
+        &rep.c_unbound_plasma_nm
+    };
+    let mut trough = f64::INFINITY;
+    for &val in series.iter().skip(start_idx.min(PBPK_TIME_POINTS - 1)) {
+        let v = val as f64;
+        if v < trough {
+            trough = v;
+        }
+    }
+    if !trough.is_finite() {
+        trough = 0.0;
+    }
+    (rep, trough)
+}
+
+fn bisect_minimum_efficacious_dose(
+    mol: &Molecule,
+    regimen: DosingRegimen,
+    cfg: DoseProjectionConfig,
+    use_brain: bool,
+    target_c_trough_u_nm: f64,
+    max_per_admin_mg: f64,
+) -> Option<(f64, OralPbpkReport)> {
+    let min_dose = 0.5_f64;
+    let (rep_min, tr_min) = eval_trough_unbound_nm(mol, min_dose, regimen, cfg, use_brain);
+    if tr_min >= target_c_trough_u_nm {
+        return Some((min_dose, rep_min));
+    }
+    let (rep_max, tr_max) = eval_trough_unbound_nm(mol, max_per_admin_mg, regimen, cfg, use_brain);
+    if tr_max < target_c_trough_u_nm {
+        return None;
+    }
+    let mut lo = min_dose;
+    let mut hi = max_per_admin_mg;
+    let mut best_rep = rep_max;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let (rep_mid, tr_mid) = eval_trough_unbound_nm(mol, mid, regimen, cfg, use_brain);
+        if tr_mid >= target_c_trough_u_nm {
+            hi = mid;
+            best_rep = rep_mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some((hi, best_rep))
+}
+
+fn is_cns_target_molecule(mol: &Molecule, cns_mpo: f64, kp_uu_brain: f64) -> bool {
+    let t = mol.target.to_ascii_lowercase();
+    let explicit_cns = t.contains("d2")
+        || t.contains("dopamine")
+        || t.contains("5-ht")
+        || t.contains("serotonin")
+        || t.contains("gaba")
+        || t.contains("mao")
+        || t.contains("ache")
+        || t.contains("bace")
+        || t.contains("cns");
+    explicit_cns || (cns_mpo >= 4.2 && kp_uu_brain >= 0.25)
+}
+
+/// Solves nonlinear human oral Minimal Efficacious Dose (`MED` for QD and BID up to `1000 mg/day`),
+/// Amidon Dose Number `Do`, and Redfern `hERG` safety margin for `mol`.
+pub fn project_human_efficacious_dose(
+    mol: &Molecule,
+    mol_idx: usize,
+    cfg: DoseProjectionConfig,
+) -> DoseProjectionRow {
+    let alerts = scan_structural_alerts(mol);
+    let phys = evaluate_physchem(mol, alerts.len());
+    let pka = evaluate_physiological_pka_74(mol);
+    let herg_ic50_nm = estimate_herg_ic50_nm(mol, &phys, &pka);
+
+    let base_50 = simulate_oral_pbpk(
+        mol,
+        PbpkDosingConfig {
+            dose_mg: 50.0,
+            regimen: DosingRegimen::SingleDose24h,
+            prandial: cfg.prandial,
+            inhibit_bbb_efflux: cfg.inhibit_bbb_efflux,
+            cyp3a4_km_um: None,
+            virtual_pop_n: 0,
+        },
+    );
+
+    let use_brain = match cfg.target_compartment {
+        TherapeuticTargetCompartment::AutoFromTargetOrCns => {
+            is_cns_target_molecule(mol, phys.cns_mpo, base_50.kp_uu_brain)
+        }
+        TherapeuticTargetCompartment::PlasmaPeripheral => false,
+        TherapeuticTargetCompartment::BrainIsfCns => true,
+    };
+
+    let ro_clamped = cfg.target_ro_trough_pct.clamp(10.0, 95.0);
+    let target_c_trough_u_nm = base_50.target_ic50_nm * (ro_clamped / (100.0 - ro_clamped));
+
+    let qd_sol = bisect_minimum_efficacious_dose(
+        mol,
+        DosingRegimen::OnceDailyQd48h,
+        cfg,
+        use_brain,
+        target_c_trough_u_nm,
+        1000.0,
+    );
+    let bid_sol = bisect_minimum_efficacious_dose(
+        mol,
+        DosingRegimen::TwiceDailyBid48h,
+        cfg,
+        use_brain,
+        target_c_trough_u_nm,
+        500.0,
+    );
+
+    let med_qd_mg = qd_sol.as_ref().map(|(d, _)| *d);
+    let med_bid_per_dose_mg = bid_sol.as_ref().map(|(d, _)| *d);
+    let med_bid_total_mg_day = med_bid_per_dose_mg.map(|d| 2.0 * d);
+
+    let (recommended_regimen, recommended_daily_dose_mg, per_admin_dose_mg, rep_med) =
+        match (qd_sol, bid_sol) {
+            (Some((qd_d, qd_rep)), Some((bid_d, bid_rep))) => {
+                let bid_tot = 2.0 * bid_d;
+                if qd_d <= 500.0 && qd_d <= 1.6 * bid_tot {
+                    ("QD".to_string(), qd_d, qd_d, qd_rep)
+                } else if bid_tot <= 500.0 || bid_tot < qd_d {
+                    ("BID".to_string(), bid_tot, bid_d, bid_rep)
+                } else {
+                    ("QD".to_string(), qd_d, qd_d, qd_rep)
+                }
+            }
+            (Some((qd_d, qd_rep)), None) => ("QD".to_string(), qd_d, qd_d, qd_rep),
+            (None, Some((bid_d, bid_rep))) => {
+                ("BID".to_string(), 2.0 * bid_d, bid_d, bid_rep)
+            }
+            (None, None) => {
+                let rep_hi = simulate_oral_pbpk(
+                    mol,
+                    PbpkDosingConfig {
+                        dose_mg: 500.0,
+                        regimen: DosingRegimen::TwiceDailyBid48h,
+                        prandial: cfg.prandial,
+                        inhibit_bbb_efflux: cfg.inhibit_bbb_efflux,
+                        cyp3a4_km_um: None,
+                        virtual_pop_n: 0,
+                    },
+                );
+                ("Exceeds 1000 mg/d".to_string(), 1000.0, 500.0, rep_hi)
+            }
+        };
+
+    // Amidon Dose Number Do = (Dose / 250 mL) / Solubility(mg/mL)
+    let sol_mg_ml = (base_50.luminal_sol_ug_ml / 1000.0).max(1e-6);
+    let dose_number_do = (per_admin_dose_mg / 250.0) / sol_mg_ml;
+    let herg_safety_margin_fold =
+        (herg_ic50_nm / rep_med.cmax_unbound_plasma_nm.max(1e-3)).clamp(0.01, 100_000.0);
+
+    let tier = if recommended_regimen == "Exceeds 1000 mg/d"
+        || recommended_daily_dose_mg > 500.0
+        || herg_safety_margin_fold < 5.0
+    {
+        ClinicalDosingTier::Challenging
+    } else if recommended_daily_dose_mg <= 50.0
+        && dose_number_do <= 1.5
+        && herg_safety_margin_fold >= 30.0
+    {
+        ClinicalDosingTier::Optimal
+    } else if recommended_daily_dose_mg <= 200.0 && herg_safety_margin_fold >= 15.0 {
+        ClinicalDosingTier::Feasible
+    } else {
+        ClinicalDosingTier::HighBurden
+    };
+
+    DoseProjectionRow {
+        mol_idx,
+        id: mol.id.clone(),
+        name: mol.name.clone(),
+        target: mol.target.clone(),
+        smiles: mol.smiles.clone(),
+        target_ic50_nm: base_50.target_ic50_nm,
+        target_ro_trough_pct: ro_clamped,
+        target_c_trough_u_nm,
+        compartment_label: if use_brain {
+            "Brain ISF (CNS)".to_string()
+        } else {
+            "Plasma (Periph)".to_string()
+        },
+        kp_uu_brain: base_50.kp_uu_brain,
+        f_oral_at_50mg_pct: base_50.f_oral_pct,
+        t_half_hr: base_50.terminal_t_half_hr,
+        luminal_sol_ug_ml: base_50.luminal_sol_ug_ml,
+        med_qd_mg,
+        med_bid_per_dose_mg,
+        med_bid_total_mg_day,
+        recommended_regimen,
+        recommended_daily_dose_mg,
+        f_oral_at_med_pct: rep_med.f_oral_pct,
+        cmax_u_plasma_at_med_nm: rep_med.cmax_unbound_plasma_nm,
+        cmax_u_brain_at_med_nm: rep_med.cmax_unbound_brain_nm,
+        cyp3a4_sat_at_med_pct: rep_med.cyp3a4_peak_saturation_pct,
+        dose_number_do,
+        estimated_herg_ic50_nm: herg_ic50_nm,
+        herg_safety_margin_fold,
+        tier,
+    }
+}
+
+/// Runs parallel (`Rayon`) Human Efficacious Dose (`MED`) & Redfern `hERG` safety-margin projections
+/// across all molecules in a campaign dataset.
+pub fn summarize_dataset_dose_projections(
+    mols: &[Molecule],
+    cfg: DoseProjectionConfig,
+) -> Vec<DoseProjectionRow> {
+    mols.par_iter()
+        .enumerate()
+        .map(|(idx, m)| project_human_efficacious_dose(m, idx, cfg))
+        .collect()
+}
+
+/// Exports an 18-column CSV table of projected QD/BID human efficacious doses (`MED`),
+/// Amidon Dose Numbers `Do`, and Redfern `hERG` safety margins.
+pub fn export_dose_projection_csv(rows: &[DoseProjectionRow]) -> String {
+    let mut out = String::from(
+        "id,name,target,compartment,target_ic50_nm,target_ro_trough_pct,target_c_trough_u_nm,kp_uu_brain,f_oral_50mg_pct,t_half_hr,luminal_sol_ug_ml,med_qd_mg,med_bid_total_mg_day,recommended_regimen,recommended_daily_mg,dose_number_do,est_herg_ic50_nm,herg_safety_margin_fold,clinical_tier\n",
+    );
+    for r in rows {
+        let qd_s = r
+            .med_qd_mg
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| ">1000".to_string());
+        let bid_s = r
+            .med_bid_total_mg_day
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| ">1000".to_string());
+        out.push_str(&format!(
+            "\"{}\",\"{}\",\"{}\",\"{}\",{:.4},{:.1},{:.4},{:.3},{:.1},{:.2},{:.2},{},{},\"{}\",{:.1},{:.2},{:.1},{:.1},\"{}\"\n",
+            r.id,
+            r.name,
+            r.target,
+            r.compartment_label,
+            r.target_ic50_nm,
+            r.target_ro_trough_pct,
+            r.target_c_trough_u_nm,
+            r.kp_uu_brain,
+            r.f_oral_at_50mg_pct,
+            r.t_half_hr,
+            r.luminal_sol_ug_ml,
+            qd_s,
+            bid_s,
+            r.recommended_regimen,
+            r.recommended_daily_dose_mg,
+            r.dose_number_do,
+            r.estimated_herg_ic50_nm,
+            r.herg_safety_margin_fold,
+            r.tier.short_label()
+        ));
+    }
+    out
+}
+
+/// Exports structured JSON for projected human efficacious doses (`MED`) and `hERG` safety margins.
+pub fn export_dose_projection_json(rows: &[DoseProjectionRow]) -> String {
+    serde_json::to_string_pretty(rows).unwrap_or_else(|_| "[]".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,5 +1793,66 @@ mod tests {
         );
         // Verify brain distribution occurred with central subtraction conserving plasma+brain total
         assert!(final_y[18] > 0.0 && rep.cmax_unbound_brain_nm > 0.0);
+    }
+
+    #[test]
+    fn test_human_dose_projection_med_bid_herg_margin_and_csv_json() {
+        let bench = load_benchmark_26();
+        let halo = bench
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("Haloperidol"))
+            .expect("Haloperidol");
+        let lapa = bench
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("Lapatinib"))
+            .expect("Lapatinib");
+
+        // 1. Potency scaling: 10x more potent analog must require strictly lower or equal daily MED
+        let mut halo_weak = halo.clone();
+        halo_weak.raw_nm = halo.raw_nm * 10.0;
+        let cfg_cns = DoseProjectionConfig {
+            target_ro_trough_pct: 50.0,
+            target_compartment: TherapeuticTargetCompartment::BrainIsfCns,
+            ..DoseProjectionConfig::default()
+        };
+        let p_potent = project_human_efficacious_dose(halo, 0, cfg_cns);
+        let p_weak = project_human_efficacious_dose(&halo_weak, 1, cfg_cns);
+        assert!(p_potent.recommended_daily_dose_mg <= p_weak.recommended_daily_dose_mg + 1e-6);
+        assert!(p_potent.target_c_trough_u_nm > 0.0);
+        assert!(p_potent.herg_safety_margin_fold > 0.0);
+        assert!(p_potent.dose_number_do > 0.0);
+
+        // 2. CNS compartment penalty for peripherally-restricted Lapatinib vs Haloperidol
+        let lapa_cns = project_human_efficacious_dose(lapa, 2, cfg_cns);
+        assert!(lapa_cns.kp_uu_brain < 0.15);
+        assert!(
+            lapa_cns.recommended_daily_dose_mg >= p_potent.recommended_daily_dose_mg,
+            "Low-Kp,uu Lapatinib should require higher CNS dose than Haloperidol"
+        );
+
+        // 3. Verify BID total daily dose <= QD dose (or equal at floor) due to smaller peak-trough swing
+        let rows = summarize_dataset_dose_projections(&bench, DoseProjectionConfig::default());
+        assert_eq!(rows.len(), bench.len());
+        for r in &rows {
+            if let (Some(qd), Some(bid_tot)) = (r.med_qd_mg, r.med_bid_total_mg_day) {
+                assert!(
+                    bid_tot <= qd + 2.0,
+                    "BID daily dose ({bid_tot:.1}) should not meaningfully exceed QD ({qd:.1}) for {}",
+                    r.name
+                );
+            }
+            assert!(r.estimated_herg_ic50_nm >= 50.0);
+            assert!(r.dose_number_do.is_finite());
+        }
+
+        // 4. Verify CSV (19 columns) and JSON exports
+        let csv = export_dose_projection_csv(&rows);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), bench.len() + 1);
+        assert_eq!(lines[0].split(',').count(), 19);
+        let json = export_dose_projection_json(&rows);
+        let back: Vec<DoseProjectionRow> =
+            serde_json::from_str(&json).expect("Valid dose projection JSON");
+        assert_eq!(back.len(), bench.len());
     }
 }
