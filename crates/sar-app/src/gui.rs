@@ -111,6 +111,7 @@ use sar_core::{
     export_campaign_scorecard_csv, export_lead_dossier_html, export_lead_dossier_svg, CampaignScorecardSummary,
     CampaignTargetProfile, LeadCampaignDossier, DOSSIER_PILLAR_LABELS, analyze_covalent_warheads_and_swaps,
     analyze_cyp_metabolism, analyze_pka_and_protomers, bondi_vdw_radius, build_curated_prodrug_parent,
+    evaluate_cyp_ddi_risk, export_ddi_risk_csv, summarize_dataset_ddi_risk,
     build_curated_ro3_seed_molecule, design_macrocycles, design_prodrugs, export_dataset_pbpk_csv,
     export_dose_projection_csv, export_dose_projection_json, export_grown_fragments_csv,
     export_macrocycles_csv, export_pbpk_timecourse_csv, export_prodrugs_csv, format_prodrugs_sdf,
@@ -831,6 +832,10 @@ pub struct SarAtlasGuiApp {
     cyp_phase_filter: u8, // 0 = All, 1 = Phase I, 2 = Phase II & I->II
     cyp_export_csv_buf: String,
     cyp_export_sdf_buf: String,
+    cyp_show_ddi_panel: bool,
+    cyp_ddi_dose_mg: f32,
+    cyp_ddi_export_csv_buf: String,
+    cyp_ddi_export_json_buf: String,
 
     // Terminal-Pair RCM & Lactam Macrocyclizer + 3D Preorganization Entropy Studio state
     macro_use_sketcher_parent: bool,
@@ -1425,6 +1430,10 @@ impl SarAtlasGuiApp {
             cyp_phase_filter: 0,
             cyp_export_csv_buf: "cyp_phase1_phase2_metabolites.csv".to_string(),
             cyp_export_sdf_buf: "cyp_metabolites.sdf".to_string(),
+            cyp_show_ddi_panel: true,
+            cyp_ddi_dose_mg: 50.0,
+            cyp_ddi_export_csv_buf: "cyp_ich_m12_ddi_risk.csv".to_string(),
+            cyp_ddi_export_json_buf: "cyp_ich_m12_ddi_risk.json".to_string(),
             macro_use_sketcher_parent: false,
             macro_pair_idx: 0,
             macro_reaction_filter: 0,
@@ -13399,6 +13408,172 @@ impl SarAtlasGuiApp {
 
                 ui.add_space(6.0);
 
+                // Section 3B: FDA / ICH M12 (2024) Static & Mechanistic CYP DDI Risk Assessment
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.cyp_show_ddi_panel, "");
+                        ui.label(
+                            RichText::new(
+                                "3B. FDA / ICH M12 (2024) Static & Mechanistic CYP3A4 / 2D6 / 2C9 DDI Risk Assessment",
+                            )
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                        ui.separator();
+                        ui.label("Oral Dose (mg):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.cyp_ddi_dose_mg)
+                                .range(5.0..=1000.0)
+                                .speed(2.0),
+                        );
+                        if ui.small_button("Export Dataset DDI CSV").clicked() {
+                            let rows = summarize_dataset_ddi_risk(
+                                &self.ds.mols,
+                                self.cyp_ddi_dose_mg as f64,
+                            );
+                            let out = self.cyp_ddi_export_csv_buf.trim().to_string();
+                            if !out.is_empty() {
+                                match std::fs::write(&out, export_ddi_risk_csv(&rows)) {
+                                    Ok(()) => {
+                                        self.status_banner = format!(
+                                            "Exported FDA/ICH M12 DDI risk CSV ({} compounds) -> {out}",
+                                            rows.len()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.status_banner = format!("DDI CSV write error: {e}");
+                                    }
+                                }
+                            }
+                        }
+                        if ui.small_button("Export Dataset DDI JSON").clicked() {
+                            let rows = summarize_dataset_ddi_risk(
+                                &self.ds.mols,
+                                self.cyp_ddi_dose_mg as f64,
+                            );
+                            let out = self.cyp_ddi_export_json_buf.trim().to_string();
+                            if !out.is_empty() {
+                                match serde_json::to_string_pretty(&rows) {
+                                    Ok(js) => match std::fs::write(&out, js) {
+                                        Ok(()) => {
+                                            self.status_banner = format!(
+                                                "Exported FDA/ICH M12 DDI risk JSON ({} compounds) -> {out}",
+                                                rows.len()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status_banner =
+                                                format!("DDI JSON write error: {e}");
+                                        }
+                                    },
+                                    Err(e) => {
+                                        self.status_banner = format!("DDI JSON encode error: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    if self.cyp_show_ddi_panel {
+                        let ddi =
+                            evaluate_cyp_ddi_risk(&target_mol, self.cyp_ddi_dose_mg as f64);
+                        let [tr, tg, tb] = ddi.overall_perpetrator_tier.rgb();
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Perpetrator: {} ({:.2}x on {})",
+                                    ddi.overall_perpetrator_tier.label(),
+                                    ddi.max_perpetrator_aucr,
+                                    ddi.worst_perpetrator_isoform.label()
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(tr, tg, tb)),
+                            );
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Victim: {:.2}x ({}{})",
+                                    ddi.max_victim_aucr,
+                                    ddi.dominant_victim_isoform.label(),
+                                    if ddi.victim_single_pathway_risk {
+                                        " — Single-Pathway Risk"
+                                    } else {
+                                        " — Balanced"
+                                    }
+                                ))
+                                .strong()
+                                .color(if ddi.victim_single_pathway_risk {
+                                    Color32::from_rgb(251, 191, 36)
+                                } else {
+                                    Color32::from_rgb(52, 211, 153)
+                                }),
+                            );
+                            ui.separator();
+                            ui.small(format!(
+                                "I_max,u = {:.4} uM | I_max,u,inlet = {:.4} uM | I_gut = {:.1} uM",
+                                ddi.i_max_u_um, ddi.i_max_u_inlet_um, ddi.i_gut_um
+                            ));
+                        });
+                        if !ddi.structural_flags.is_empty() {
+                            ui.colored_label(
+                                Color32::from_rgb(251, 191, 36),
+                                format!("Structural DDI / MBI Flags: {}", ddi.structural_flags.join(" | ")),
+                            );
+                        }
+                        ui.add_space(3.0);
+                        egui::Grid::new("cyp_ich_m12_ddi_grid")
+                            .num_columns(10)
+                            .striped(true)
+                            .spacing([10.0, 3.0])
+                            .show(ui, |ui| {
+                                for col in [
+                                    "Isoform",
+                                    "Index Probe",
+                                    "Ki,u (uM)",
+                                    "R1 (>=1.02)",
+                                    "R1,gut (>=11)",
+                                    "R2 TDI (>=1.25)",
+                                    "Mech AUCR",
+                                    "FDA Tier",
+                                    "Victim fm",
+                                    "Victim AUCR",
+                                ] {
+                                    ui.label(RichText::new(col).strong());
+                                }
+                                ui.end_row();
+                                for iso in &ddi.isoforms {
+                                    let [ir, ig, ib] = iso.isoform.rgb();
+                                    let [pr, pg, pb] = iso.perpetrator_tier.rgb();
+                                    ui.colored_label(
+                                        Color32::from_rgb(ir, ig, ib),
+                                        iso.isoform.label(),
+                                    );
+                                    ui.label(iso.probe_substrate);
+                                    ui.monospace(format!("{:.2}", iso.ki_u_um));
+                                    ui.monospace(format!("{:.3}", iso.r1_basic));
+                                    ui.monospace(if iso.isoform == CypIsoform::Cyp3a4 {
+                                        format!("{:.1}", iso.r1_gut)
+                                    } else {
+                                        "-".to_string()
+                                    });
+                                    ui.monospace(format!("{:.3}", iso.r2_tdi));
+                                    ui.monospace(format!("{:.2}x", iso.mechanistic_aucr));
+                                    ui.colored_label(
+                                        Color32::from_rgb(pr, pg, pb),
+                                        iso.perpetrator_tier.short_label(),
+                                    );
+                                    ui.monospace(format!("{:.0}%", iso.victim_fm * 100.0));
+                                    ui.monospace(format!("{:.2}x", iso.victim_aucr_strong_inhibitor));
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+
+                ui.add_space(6.0);
+
                 // Section 4: Dataset-Wide Hepatic SMARTCyp Clearance & Bioactivation Matrix
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(
@@ -18573,6 +18748,7 @@ impl SarAtlasGuiApp {
             ToggleParetoOnly,
             LoadBenchmark26,
             ProjectHumanDoseMed,
+            AuditCypDdiRisk,
         }
 
         let q = self.cmd_palette_query.trim().to_ascii_lowercase();
@@ -18611,6 +18787,7 @@ impl SarAtlasGuiApp {
             ("pareto only frontier leads filter rank", 73, PaletteEntry::ToggleParetoOnly),
             ("benchmark 26 reload dataset", 72, PaletteEntry::LoadBenchmark26),
             ("pbpk med human efficacious dose herg margin projection ivive", 76, PaletteEntry::ProjectHumanDoseMed),
+            ("cyp ddi ich m12 fda aucr tdi mbi metabolism perpetrator victim risk", 76, PaletteEntry::AuditCypDdiRisk),
         ] {
             if !tokens.is_empty() && tokens.iter().all(|tk| kw.contains(tk)) {
                 matches.push((sc_base, act));
@@ -18803,6 +18980,17 @@ impl SarAtlasGuiApp {
                                         activate_idx = Some(idx);
                                     }
                                 }
+                                PaletteEntry::AuditCypDdiRisk => {
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            "[Metabolism Action]  FDA / ICH M12 CYP3A4/2D6/2C9 DDI Risk & AUCR Audit",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate_idx = Some(idx);
+                                    }
+                                }
                             }
                         }
                     });
@@ -18847,6 +19035,13 @@ impl SarAtlasGuiApp {
                         self.navigate_to_tab(WorkbenchTab::OralPbpkAndKpuu);
                         self.status_banner =
                             "Enabled IVIVE Human Efficacious Dose (MED) & Redfern hERG safety margin projection."
+                                .to_string();
+                    }
+                    PaletteEntry::AuditCypDdiRisk => {
+                        self.cyp_show_ddi_panel = true;
+                        self.navigate_to_tab(WorkbenchTab::CypAndMetabolites);
+                        self.status_banner =
+                            "Opened FDA / ICH M12 (2024) CYP3A4/2D6/2C9 DDI Risk & AUCR Assessment."
                                 .to_string();
                     }
                 }

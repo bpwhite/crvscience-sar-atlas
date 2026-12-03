@@ -86,6 +86,7 @@ use sar_core::{
     DeNovoConfig, DeNovoGoalPreset, build_lead_campaign_dossier, evaluate_campaign_scorecard,
     export_campaign_dossier_html, export_campaign_scorecard_csv, export_lead_dossier_html,
     export_lead_dossier_svg, CampaignTargetProfile, analyze_covalent_warheads_and_swaps, analyze_cyp_metabolism,
+    evaluate_cyp_ddi_risk, export_ddi_risk_csv, summarize_dataset_ddi_risk,
     analyze_pka_and_protomers, build_auto_free_wilson_matrix, build_curated_prodrug_parent,
     build_curated_ro3_seed_molecule, compute_kier_flexibility_phi, design_macrocycles, design_prodrugs,
     export_grown_fragments_csv, export_macrocycles_csv, export_metabolites_csv, export_dataset_pbpk_csv,
@@ -955,6 +956,18 @@ enum Commands {
         /// Optional MDL V2000 `.sdf` output path for the enumerated Phase I/II metabolite structures.
         #[arg(long)]
         export_metabolites_sdf: Option<PathBuf>,
+        /// Run FDA / ICH M12 (2024) Static & Mechanistic CYP3A4/2D6/2C9 Drug-Drug Interaction (`DDI`) risk assessment.
+        #[arg(long, default_value_t = false)]
+        ddi_risk: bool,
+        /// Oral dose (`mg`) used for coupled PBPK unbound exposure (`I_max,u`, `I_max,u,inlet`, `I_gut`) in `--ddi-risk`.
+        #[arg(long, default_value_t = 50.0)]
+        dose_mg: f64,
+        /// Optional `.csv` output path for FDA / ICH M12 CYP DDI risk assessment table.
+        #[arg(long)]
+        export_ddi_csv: Option<PathBuf>,
+        /// Optional `.json` output path for structured FDA / ICH M12 CYP DDI risk report.
+        #[arg(long)]
+        export_ddi_json: Option<PathBuf>,
     },
     /// Enumerate heterobifunctional `PROTAC` degraders (`CRBN`/`VHL` x 10 linkers), `bRo5` chameleonicity (`ePSA`/`AB-MPS`), and Hook-Effect equilibria.
     Protac {
@@ -4650,8 +4663,13 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
             sequential_phase2,
             export_csv,
             export_metabolites_sdf,
+            ddi_risk,
+            dose_mg,
+            export_ddi_csv,
+            export_ddi_json,
         } => {
             let ds = load_dataset_or_project(input.as_ref(), 0.30, 6.0);
+            let run_ddi = ddi_risk || export_ddi_csv.is_some() || export_ddi_json.is_some();
             if smiles.is_some() || id.is_some() {
                 let target_mol = if let Some(ref smi) = smiles {
                     let mut m = parse_smiles(smi).unwrap_or_else(|e| {
@@ -4740,6 +4758,64 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                     );
                 }
 
+                if run_ddi {
+                    let ddi = evaluate_cyp_ddi_risk(&target_mol, dose_mg);
+                    println!(
+                        "--- FDA / ICH M12 (2024) CYP DDI Risk Assessment (Dose = {:.1} mg) ---",
+                        ddi.dose_mg
+                    );
+                    println!(
+                        "  PBPK Exposure : I_max,u = {:.4} uM | I_max,u,inlet = {:.4} uM | I_gut = {:.2} uM",
+                        ddi.i_max_u_um, ddi.i_max_u_inlet_um, ddi.i_gut_um
+                    );
+                    println!(
+                        "  Overall Risk  : Perpetrator {} ({:.2}x on {}) | Victim {:.2}x ({}{})",
+                        ddi.overall_perpetrator_tier.label(),
+                        ddi.max_perpetrator_aucr,
+                        ddi.worst_perpetrator_isoform.label(),
+                        ddi.max_victim_aucr,
+                        ddi.dominant_victim_isoform.label(),
+                        if ddi.victim_single_pathway_risk { " - SINGLE-PATHWAY RISK" } else { "" }
+                    );
+                    for iso in &ddi.isoforms {
+                        println!(
+                            "    {:<6} ({:<16}) | Ki,u {:>6.2} uM | R1 {:>5.2} | R1,gut {:>6.1} | R2 {:>5.2} | AUCR {:>5.2}x [{}] | Vic fm {:.0}% (AUCR {:.2}x)",
+                            iso.isoform.label(),
+                            iso.probe_substrate,
+                            iso.ki_u_um,
+                            iso.r1_basic,
+                            iso.r1_gut,
+                            iso.r2_tdi,
+                            iso.mechanistic_aucr,
+                            iso.perpetrator_tier.short_label(),
+                            iso.victim_fm * 100.0,
+                            iso.victim_aucr_strong_inhibitor
+                        );
+                    }
+                    if let Some(ref p) = export_ddi_csv {
+                        if let Err(e) = std::fs::write(p, export_ddi_risk_csv(&[ddi.clone()])) {
+                            eprintln!("Failed to write DDI CSV {}: {e}", p.display());
+                            std::process::exit(1);
+                        }
+                        println!("Exported FDA/ICH M12 DDI CSV -> {}", p.display());
+                    }
+                    if let Some(ref p) = export_ddi_json {
+                        match serde_json::to_string_pretty(&ddi) {
+                            Ok(js) => {
+                                if let Err(e) = std::fs::write(p, js) {
+                                    eprintln!("Failed to write DDI JSON {}: {e}", p.display());
+                                    std::process::exit(1);
+                                }
+                                println!("Exported FDA/ICH M12 DDI JSON -> {}", p.display());
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to serialize DDI JSON: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+
                 if let Some(csv_out) = export_csv {
                     std::fs::write(&csv_out, export_metabolites_csv(&rep))
                         .expect("Failed to write metabolites CSV");
@@ -4754,6 +4830,50 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                         mols.len(),
                         sdf_out.display()
                     );
+                }
+            } else if run_ddi {
+                let ddi_rows = summarize_dataset_ddi_risk(&ds.mols, dose_mg);
+                println!(
+                    "=== SAR-Atlas v3.8.0 FDA / ICH M12 (2024) Dataset CYP DDI Risk Triage ({} compounds @ {:.1} mg) ===",
+                    ddi_rows.len(),
+                    dose_mg
+                );
+                for r in &ddi_rows {
+                    println!(
+                        "  {:<22} ({:<11}) | Max AUCR {:>5.2}x [{:<8}] ({:<6}) | 3A4 {:>4.2}x | 2D6 {:>4.2}x | 2C9 {:>4.2}x | Victim {:>4.2}x ({})",
+                        r.compound_name,
+                        r.target_name,
+                        r.max_perpetrator_aucr,
+                        r.overall_perpetrator_tier.short_label(),
+                        r.worst_perpetrator_isoform.label(),
+                        r.isoforms[0].mechanistic_aucr,
+                        r.isoforms[1].mechanistic_aucr,
+                        r.isoforms[2].mechanistic_aucr,
+                        r.max_victim_aucr,
+                        r.dominant_victim_isoform.label()
+                    );
+                }
+                if let Some(ref p) = export_ddi_csv {
+                    if let Err(e) = std::fs::write(p, export_ddi_risk_csv(&ddi_rows)) {
+                        eprintln!("Failed to write dataset DDI CSV {}: {e}", p.display());
+                        std::process::exit(1);
+                    }
+                    println!("Exported dataset FDA/ICH M12 DDI CSV -> {}", p.display());
+                }
+                if let Some(ref p) = export_ddi_json {
+                    match serde_json::to_string_pretty(&ddi_rows) {
+                        Ok(js) => {
+                            if let Err(e) = std::fs::write(p, js) {
+                                eprintln!("Failed to write dataset DDI JSON {}: {e}", p.display());
+                                std::process::exit(1);
+                            }
+                            println!("Exported dataset FDA/ICH M12 DDI JSON -> {}", p.display());
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to serialize dataset DDI JSON: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             } else {
                 println!(

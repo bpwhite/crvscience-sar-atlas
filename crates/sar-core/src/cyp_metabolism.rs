@@ -1381,3 +1381,466 @@ pub fn export_metabolites_csv(rep: &CypMetabolismReport) -> String {
     }
     out
 }
+
+// ================================================================================================
+// FDA / ICH M12 (2024) Static & Mechanistic CYP Drug-Drug Interaction (DDI) Risk Assessment
+// ================================================================================================
+
+/// FDA / ICH M12 (2024) clinical CYP perpetrator DDI severity tier based on mechanistic `AUCR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DdiRiskTier {
+    Negligible,
+    Weak,
+    Moderate,
+    Strong,
+}
+
+impl DdiRiskTier {
+    pub fn from_aucr(aucr: f64) -> Self {
+        if aucr >= 5.0 {
+            Self::Strong
+        } else if aucr >= 2.0 {
+            Self::Moderate
+        } else if aucr >= 1.25 {
+            Self::Weak
+        } else {
+            Self::Negligible
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Negligible => "Negligible (<1.25x)",
+            Self::Weak => "Weak (1.25-2.0x)",
+            Self::Moderate => "Moderate (2.0-5.0x)",
+            Self::Strong => "Strong (>=5.0x)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Negligible => "None",
+            Self::Weak => "Weak",
+            Self::Moderate => "Moderate",
+            Self::Strong => "Strong",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Negligible => [52, 211, 153],  // Emerald
+            Self::Weak => [56, 189, 248],        // Sky Cyan
+            Self::Moderate => [251, 191, 36],    // Amber
+            Self::Strong => [248, 113, 113],     // Coral Red
+        }
+    }
+}
+
+/// Per-isoform FDA / ICH M12 static basic (`R1`, `R1,gut`, `R2`) and mechanistic static (`AUCR`)
+/// perpetrator + victim DDI evaluation for one human CYP isoform (`CYP3A4`, `CYP2D6`, or `CYP2C9`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CypIsoformDdiAssessment {
+    pub isoform: CypIsoform,
+    /// Sensitive clinical index probe substrate (`Midazolam`, `Dextromethorphan`, `S-Warfarin`).
+    #[serde(skip_deserializing)]
+    pub probe_substrate: &'static str,
+    /// Probe substrate fraction metabolized (`f_m`) by this isoform.
+    pub probe_fm: f64,
+    /// Probe substrate intestinal availability (`F_g`).
+    pub probe_fg: f64,
+    /// Structure-predicted unbound reversible inhibition constant `K_i,u` (`uM`).
+    pub ki_u_um: f64,
+    /// `true` if structural mechanism-based / time-dependent inactivation (MBI/TDI) motif is detected.
+    pub mbi_alert: bool,
+    /// Predicted MBI maximal inactivation rate `k_inact` (`min^-1`; `0.0` when no MBI alert).
+    pub k_inact_per_min: f64,
+    /// Predicted unbound MBI half-maximal concentration `K_I,u` (`uM`).
+    pub k_i_inact_u_um: f64,
+    /// FDA/ICH M12 basic reversible systemic ratio `R1 = 1 + I_max,u / K_i,u` (flag `>= 1.02`).
+    pub r1_basic: f64,
+    /// FDA/ICH M12 basic intestinal CYP3A4 ratio `R1,gut = 1 + I_gut / K_i,u` (flag `>= 11.0`; `1.0` for non-3A4).
+    pub r1_gut: f64,
+    /// FDA/ICH M12 basic TDI/MBI ratio `R2 = (k_obs + k_deg) / k_deg` (flag `>= 1.25`).
+    pub r2_tdi: f64,
+    /// `true` if any basic FDA/ICH M12 cutoff (`R1 >= 1.02`, `R1,gut >= 11.0`, or `R2 >= 1.25`) is exceeded.
+    pub basic_cutoff_triggered: bool,
+    /// Mechanistic static net probe-substrate `AUCR` (`AUCR_h * AUCR_g`, Fahmi et al. 2009 / ICH M12).
+    pub mechanistic_aucr: f64,
+    pub perpetrator_tier: DdiRiskTier,
+    /// Compound's own `SMARTCyp` fraction metabolized `f_m` via this isoform (`0..1`).
+    pub victim_fm: f64,
+    /// Worst-case victim `AUCR = 1 / (1 - f_m)` under co-administration of a strong clinical inhibitor.
+    pub victim_aucr_strong_inhibitor: f64,
+}
+
+/// Complete FDA / ICH M12 (2024) CYP Drug-Drug Interaction (`DDI`) risk profile for a compound.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CypDdiRiskReport {
+    pub compound_id: String,
+    pub compound_name: String,
+    pub target_name: String,
+    pub dose_mg: f64,
+    pub mw: f64,
+    pub logd_74: f64,
+    /// Unbound systemic plasma `Cmax,u` (`uM`) from mechanistic oral `PBPK`.
+    pub i_max_u_um: f64,
+    /// Unbound hepatic portal-vein inlet concentration `I_max,u,inlet` (`uM`).
+    pub i_max_u_inlet_um: f64,
+    /// Intestinal luminal enterocyte concentration `I_gut = Dose / 250 mL` (`uM`).
+    pub i_gut_um: f64,
+    /// Detected structural CYP inhibition / MBI pharmacophore flags.
+    pub structural_flags: Vec<String>,
+    pub isoforms: [CypIsoformDdiAssessment; 3],
+    pub worst_perpetrator_isoform: CypIsoform,
+    pub max_perpetrator_aucr: f64,
+    pub overall_perpetrator_tier: DdiRiskTier,
+    pub dominant_victim_isoform: CypIsoform,
+    pub max_victim_aucr: f64,
+    /// `true` if `max_victim_aucr >= 2.0` (`f_m >= 0.50` on a single CYP pathway).
+    pub victim_single_pathway_risk: bool,
+}
+
+/// Counts aromatic nitrogen heme-chelator motifs (pyridine/imidazole/triazole-like ring `N` with deg 2).
+fn count_heme_chelator_nitrogens(mol: &Molecule) -> usize {
+    mol.atoms
+        .iter()
+        .enumerate()
+        .filter(|&(u, a)| {
+            a.elem == Element::N
+                && a.aromatic
+                && mol.adj[u].len() == 2
+                && a.charge == 0
+        })
+        .count()
+}
+
+/// Detects structural mechanism-based inactivation (MBI / TDI) liabilities:
+/// terminal alkynes, furan/thiophene 5-membered heterocycles, methylenedioxy rings,
+/// or reactive bioactivation metabolites predicted by `SMARTCyp`.
+fn detect_mbi_structural_flags(mol: &Molecule, met: &CypMetabolismReport) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    let has_terminal_alkyne = mol.bonds.iter().any(|b| {
+        b.order == BondOrder::Triple
+            && ((mol.atoms[b.a].elem == Element::C && mol.adj[b.a].len() == 1)
+                || (mol.atoms[b.b].elem == Element::C && mol.adj[b.b].len() == 1))
+    });
+    if has_terminal_alkyne {
+        flags.push("Terminal alkyne (ketene/heme-alkylation TDI)".to_string());
+    }
+    let has_five_ring_o_or_s = mol.atoms.iter().enumerate().any(|(u, a)| {
+        (a.elem == Element::O || a.elem == Element::S) && a.aromatic && mol.adj[u].len() == 2
+    });
+    if has_five_ring_o_or_s {
+        flags.push("Furan/thiophene aromatic ring (epoxide/S-oxide TDI)".to_string());
+    }
+    let has_methylenedioxy = mol.atoms.iter().enumerate().any(|(u, a)| {
+        if a.elem != Element::C || a.aromatic || !a.in_ring || mol.adj[u].len() != 2 {
+            return false;
+        }
+        let o_ring_nbs = mol.adj[u]
+            .iter()
+            .filter(|&&(nb, _)| mol.atoms[nb].elem == Element::O && mol.atoms[nb].in_ring)
+            .count();
+        o_ring_nbs == 2
+    });
+    if has_methylenedioxy {
+        flags.push("Methylenedioxy ring (carbene MI-complex TDI)".to_string());
+    }
+    if met.metabolites.iter().any(|m| m.is_reactive_bioactivation) {
+        flags.push("SMARTCyp reactive bioactivation / quinone-imine precursor".to_string());
+    }
+    if count_heme_chelator_nitrogens(mol) >= 2 {
+        flags.push("Multi-aza aromatic heme-Fe(II) coordination motif".to_string());
+    }
+    flags
+}
+
+/// Evaluates FDA / ICH M12 (2024) static basic (`R1`, `R1,gut`, `R2`) and mechanistic static
+/// (`AUCR`) CYP3A4/2D6/2C9 Drug-Drug Interaction risk coupled with oral `PBPK` unbound exposure.
+pub fn evaluate_cyp_ddi_risk(mol: &Molecule, dose_mg: f64) -> CypDdiRiskReport {
+    let dose = dose_mg.clamp(1.0, 2000.0);
+    let met = analyze_cyp_metabolism(mol, false);
+    let pka = evaluate_physiological_pka_74(mol);
+    let sites = perceive_ionizable_sites(mol);
+    let has_basic_n = sites.iter().any(|s| s.kind == IonSiteKind::Basic && s.micro_pka >= 7.0);
+    let has_acid = sites.iter().any(|s| s.kind == IonSiteKind::Acidic && s.micro_pka <= 6.5);
+    let heme_n = count_heme_chelator_nitrogens(mol);
+    let mw = met.parent_mw.max(80.0);
+    let logd = met.parent_logd_74;
+
+    // Coupled deterministic oral PBPK unbound exposure (virtual_pop_n = 0 for fast O(1) pass)
+    let pbpk_cfg = crate::pbpk_oral::PbpkDosingConfig {
+        dose_mg: dose,
+        virtual_pop_n: 0,
+        ..Default::default()
+    };
+    let pbpk = crate::pbpk_oral::simulate_oral_pbpk(mol, pbpk_cfg);
+
+    let i_max_u_um = (pbpk.cmax_unbound_plasma_nm * 1e-3).max(1e-5);
+    // FDA / ICH M12 hepatic portal inlet unbound concentration:
+    // I_max,u,inlet = I_max,u + fu_p * fa * fg * k_a * Dose_umol / Q_h (k_a = 6.0 hr^-1, Q_h = 97.0 L/hr)
+    let dose_umol = (dose / mw) * 1000.0;
+    let portal_add_um =
+        pbpk.fu_plasma * pbpk.fa_integrated * pbpk.fg_gut_wall * 6.0 * dose_umol / 97.0;
+    let i_max_u_inlet_um = (i_max_u_um + portal_add_um).max(i_max_u_um);
+    // FDA / ICH M12 enterocyte concentration: Dose / 250 mL (0.25 L)
+    let i_gut_um = (dose_umol / 0.25).max(1e-4);
+
+    let structural_flags = detect_mbi_structural_flags(mol, &met);
+    let has_mbi = structural_flags.iter().any(|f| f.contains("TDI") || f.contains("bioactivation"));
+
+    // Structure-derived reversible K_i,u (uM) across CYP3A4, CYP2D6, CYP2C9
+    let logd_pos = (logd - 1.5).max(0.0);
+    let mw_excess = ((mw - 350.0) / 150.0).clamp(-0.5, 2.0);
+
+    // CYP3A4: large lipophilic binding cavity, sensitive to MW, logD, and azole/pyridine heme-Fe ligands
+    let log10_ki_3a4 = (1.65 - 0.34 * logd_pos - 0.28 * mw_excess - 0.42 * (heme_n.min(3) as f64))
+        .clamp(-1.1, 2.3);
+    let ki_3a4 = 10.0_f64.powf(log10_ki_3a4);
+
+    // CYP2D6: Asp301 anionic anchor strongly favors protonated basic amines + lipophilic aromatics
+    let log10_ki_2d6 = (1.85
+        - if has_basic_n { 0.95 } else { 0.0 }
+        - 0.25 * logd_pos
+        - 0.18 * (heme_n.min(2) as f64))
+    .clamp(-1.0, 2.3);
+    let ki_2d6 = 10.0_f64.powf(log10_ki_2d6);
+
+    // CYP2C9: Arg108 cationic anchor favors acidic carboxylic/sulfonamide scaffolds + lipophilicity
+    let log10_ki_2c9 = (1.80
+        - if has_acid { 0.90 } else { 0.0 }
+        - 0.28 * logd_pos
+        + if has_basic_n { 0.35 } else { 0.0 })
+    .clamp(-0.9, 2.3);
+    let ki_2c9 = 10.0_f64.powf(log10_ki_2c9);
+
+    let ki_by_iso = [ki_3a4, ki_2d6, ki_2c9];
+    let probe_names = ["Midazolam", "Dextromethorphan", "S-Warfarin"];
+    let probe_fms = [0.94_f64, 0.90, 0.87];
+    let probe_fgs = [0.57_f64, 1.00, 1.00];
+    // Human hepatic CYP turnover degradation rate constants k_deg (min^-1)
+    let k_deg_hepatic = [0.00032_f64, 0.00022, 0.00011];
+    let k_deg_gut_3a4 = 0.00048_f64;
+
+    let build_iso = |idx: usize| -> CypIsoformDdiAssessment {
+        let iso = CypIsoform::ALL[idx];
+        let ki_u = ki_by_iso[idx];
+        let r1_basic = 1.0 + i_max_u_um / ki_u;
+        let r1_gut = if idx == 0 {
+            1.0 + i_gut_um / ki_u
+        } else {
+            1.0
+        };
+
+        // Mechanism-based inactivation (TDI) primarily affects CYP3A4 (and CYP2D6 if basic amine + MBI)
+        let iso_mbi = has_mbi && (idx == 0 || (idx == 1 && has_basic_n) || (idx == 2 && has_acid));
+        let (k_inact, k_i_inact_u) = if iso_mbi {
+            let ki_mbi = (ki_u * 2.2).clamp(0.4, 80.0);
+            let kin = if idx == 0 { 0.028 } else { 0.015 };
+            (kin, ki_mbi)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let k_deg = k_deg_hepatic[idx];
+        let k_obs_h = if iso_mbi {
+            k_inact * i_max_u_inlet_um / (k_i_inact_u + i_max_u_inlet_um)
+        } else {
+            0.0
+        };
+        let r2_tdi = (k_obs_h + k_deg) / k_deg;
+
+        let basic_cutoff_triggered =
+            r1_basic >= 1.02 || (idx == 0 && r1_gut >= 11.0) || r2_tdi >= 1.25;
+
+        // Fahmi et al. (2009) / ICH M12 mechanistic static AUCR
+        let a_h = 1.0 / (1.0 + i_max_u_inlet_um / ki_u);
+        let b_h = k_deg / (k_deg + k_obs_h);
+        let fm_p = probe_fms[idx];
+        let aucr_h = 1.0 / (fm_p * (a_h * b_h) + (1.0 - fm_p));
+
+        let fg_p = probe_fgs[idx];
+        let aucr_g = if idx == 0 {
+            let a_g = 1.0 / (1.0 + i_gut_um / ki_u);
+            let k_obs_g = if iso_mbi {
+                k_inact * i_gut_um / (k_i_inact_u + i_gut_um)
+            } else {
+                0.0
+            };
+            let b_g = k_deg_gut_3a4 / (k_deg_gut_3a4 + k_obs_g);
+            1.0 / ((1.0 - fg_p) * (a_g * b_g) + fg_p)
+        } else {
+            1.0
+        };
+
+        let mechanistic_aucr = (aucr_h * aucr_g).clamp(1.0, 50.0);
+        let perpetrator_tier = DdiRiskTier::from_aucr(mechanistic_aucr);
+
+        let victim_fm = met.isoform_fraction_fm[idx].clamp(0.0, 0.95);
+        let victim_aucr_strong_inhibitor = 1.0 / (1.0 - victim_fm);
+
+        CypIsoformDdiAssessment {
+            isoform: iso,
+            probe_substrate: probe_names[idx],
+            probe_fm: fm_p,
+            probe_fg: fg_p,
+            ki_u_um: ki_u,
+            mbi_alert: iso_mbi,
+            k_inact_per_min: k_inact,
+            k_i_inact_u_um: k_i_inact_u,
+            r1_basic,
+            r1_gut,
+            r2_tdi,
+            basic_cutoff_triggered,
+            mechanistic_aucr,
+            perpetrator_tier,
+            victim_fm,
+            victim_aucr_strong_inhibitor,
+        }
+    };
+
+    let isoforms = [build_iso(0), build_iso(1), build_iso(2)];
+
+    let mut worst_perp_idx = 0usize;
+    let mut worst_vic_idx = 0usize;
+    for i in 1..3 {
+        if isoforms[i].mechanistic_aucr > isoforms[worst_perp_idx].mechanistic_aucr {
+            worst_perp_idx = i;
+        }
+        if isoforms[i].victim_aucr_strong_inhibitor
+            > isoforms[worst_vic_idx].victim_aucr_strong_inhibitor
+        {
+            worst_vic_idx = i;
+        }
+    }
+
+    let worst_perpetrator_isoform = isoforms[worst_perp_idx].isoform;
+    let dominant_victim_isoform = isoforms[worst_vic_idx].isoform;
+    let max_perpetrator_aucr = isoforms[worst_perp_idx].mechanistic_aucr;
+    let max_victim_aucr = isoforms[worst_vic_idx].victim_aucr_strong_inhibitor;
+
+    let _ = pka; // retained via met.parent_logd_74 and sites
+    CypDdiRiskReport {
+        compound_id: mol.id.clone(),
+        compound_name: mol.name.clone(),
+        target_name: mol.target.clone(),
+        dose_mg: dose,
+        mw,
+        logd_74: logd,
+        i_max_u_um,
+        i_max_u_inlet_um,
+        i_gut_um,
+        structural_flags,
+        isoforms,
+        worst_perpetrator_isoform,
+        max_perpetrator_aucr,
+        overall_perpetrator_tier: DdiRiskTier::from_aucr(max_perpetrator_aucr),
+        dominant_victim_isoform,
+        max_victim_aucr,
+        victim_single_pathway_risk: max_victim_aucr >= 2.0,
+    }
+}
+
+/// Evaluates FDA / ICH M12 CYP DDI risk across an entire dataset, sorted by highest perpetrator `AUCR`.
+pub fn summarize_dataset_ddi_risk(mols: &[Molecule], dose_mg: f64) -> Vec<CypDdiRiskReport> {
+    let mut rows: Vec<CypDdiRiskReport> = mols
+        .iter()
+        .map(|m| evaluate_cyp_ddi_risk(m, dose_mg))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.max_perpetrator_aucr
+            .partial_cmp(&a.max_perpetrator_aucr)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.compound_id.cmp(&b.compound_id))
+    });
+    rows
+}
+
+/// Exports FDA / ICH M12 CYP DDI perpetrator & victim assessments to CSV.
+pub fn export_ddi_risk_csv(reports: &[CypDdiRiskReport]) -> String {
+    let mut out = String::from(
+        "compound_id,compound_name,target,dose_mg,i_max_u_um,i_max_u_inlet_um,i_gut_um,ki_3a4_um,r1_3a4,r1_gut_3a4,r2_3a4,aucr_3a4,ki_2d6_um,r1_2d6,r2_2d6,aucr_2d6,ki_2c9_um,r1_2c9,r2_2c9,aucr_2c9,worst_perpetrator,max_aucr,perpetrator_tier,dominant_victim,max_victim_aucr,victim_risk,flags\n",
+    );
+    for r in reports {
+        let a3 = &r.isoforms[0];
+        let a2 = &r.isoforms[1];
+        let ac = &r.isoforms[2];
+        let flags_joined = r.structural_flags.join("; ");
+        out.push_str(&format!(
+            "\"{}\",\"{}\",\"{}\",{:.1},{:.4},{:.4},{:.2},{:.3},{:.3},{:.2},{:.3},{:.2},{:.3},{:.3},{:.3},{:.2},{:.3},{:.3},{:.3},{:.2},\"{}\",{:.2},\"{}\",\"{}\",{:.2},{},\"{}\"\n",
+            r.compound_id,
+            r.compound_name,
+            r.target_name,
+            r.dose_mg,
+            r.i_max_u_um,
+            r.i_max_u_inlet_um,
+            r.i_gut_um,
+            a3.ki_u_um,
+            a3.r1_basic,
+            a3.r1_gut,
+            a3.r2_tdi,
+            a3.mechanistic_aucr,
+            a2.ki_u_um,
+            a2.r1_basic,
+            a2.r2_tdi,
+            a2.mechanistic_aucr,
+            ac.ki_u_um,
+            ac.r1_basic,
+            ac.r2_tdi,
+            ac.mechanistic_aucr,
+            r.worst_perpetrator_isoform.label(),
+            r.max_perpetrator_aucr,
+            r.overall_perpetrator_tier.short_label(),
+            r.dominant_victim_isoform.label(),
+            r.max_victim_aucr,
+            r.victim_single_pathway_risk,
+            flags_joined
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod ddi_tests {
+    use super::*;
+    use crate::fixtures::load_benchmark_26;
+
+    #[test]
+    fn ich_m12_ddi_risk_orders_dose_and_flags_mbi_alkyne() {
+        let mols = load_benchmark_26();
+        let erlotinib = mols
+            .iter()
+            .find(|m| m.id == "CHEMBL553")
+            .expect("Erlotinib in benchmark 26");
+        let low_dose = evaluate_cyp_ddi_risk(erlotinib, 10.0);
+        let high_dose = evaluate_cyp_ddi_risk(erlotinib, 150.0);
+
+        // Erlotinib carries a terminal alkyne -> MBI/TDI alert must be detected
+        assert!(
+            high_dose.isoforms[0].mbi_alert,
+            "Erlotinib terminal alkyne should trigger CYP3A4 MBI/TDI alert"
+        );
+        assert!(
+            high_dose.max_perpetrator_aucr >= low_dose.max_perpetrator_aucr,
+            "Higher oral dose must yield monotonic or equal perpetrator AUCR ({} vs {})",
+            high_dose.max_perpetrator_aucr,
+            low_dose.max_perpetrator_aucr
+        );
+        assert!(high_dose.i_gut_um > high_dose.i_max_u_inlet_um);
+        assert!(high_dose.max_victim_aucr >= 1.0);
+    }
+
+    #[test]
+    fn dataset_ddi_summary_and_csv_export_are_well_formed() {
+        let mols = load_benchmark_26();
+        let summary = summarize_dataset_ddi_risk(&mols, 50.0);
+        assert_eq!(summary.len(), mols.len());
+        for w in summary.windows(2) {
+            assert!(w[0].max_perpetrator_aucr >= w[1].max_perpetrator_aucr - 1e-12);
+        }
+        let csv = export_ddi_risk_csv(&summary);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), mols.len() + 1);
+        assert!(lines[0].contains("aucr_3a4"));
+    }
+}

@@ -33,8 +33,11 @@
 ## Quick Start & CLI Usage
 
 ```bash
-# Run all 79 offline unit and integration tests across sar-core and sar-app
+# Run all 81 offline unit and integration tests across sar-core and sar-app
 cargo test --workspace --release
+
+# Run FDA / ICH M12 (2024) Static & Mechanistic CYP3A4/2D6/2C9 DDI risk assessment (R1, R1,gut, R2 TDI, AUCR & victim risk)
+cargo run --release -- metabolism --ddi-risk --dose-mg 50 --export-ddi-csv cyp_ich_m12_ddi.csv --export-ddi-json cyp_ich_m12_ddi.json
 
 # Project human Minimal Efficacious Dose (MED QD/BID), Amidon Do, & Redfern hERG safety margins
 cargo run --release -- pbpk --dose-proj --target-ro 50 --compartment auto --export-csv med_proj.csv --export-json med_proj.json
@@ -131,7 +134,8 @@ See [`CITATION.cff`](CITATION.cff) for machine-readable BibTeX/CFF metadata, [`d
 
 ## Verification & Validation Telemetry
 
-- **Workspace Suite**: `cargo test --workspace --release` (`79 passed; 0 failed`: `65` `sar-core` unit tests, `3` `headless_validation` benchmarks, `11` `sar-app` unit/GUI tests).
+- **Workspace Suite**: `cargo test --workspace --release` (`81 passed; 0 failed`: `67` `sar-core` unit tests, `3` `headless_validation` benchmarks, `11` `sar-app` unit/GUI tests).
+- **FDA / ICH M12 (2024) CYP DDI Risk Assessment (`cyp_metabolism.rs`, `CYP & Metabolites` & `Ctrl+K`)**: `evaluate_cyp_ddi_risk` and `summarize_dataset_ddi_risk` couple oral `PBPK` unbound exposure (`I_max,u`, `I_max,u,inlet`, `I_gut = Dose / 250 mL`) with structure-derived `CYP3A4`/`2D6`/`2C9` `K_i,u`, mechanism-based inactivation (`R2` TDI/MBI), Fahmi-model probe-substrate `AUCR` (`Midazolam`, `Dextromethorphan`, `S-Warfarin`), and victim single-pathway risk, wired to `metabolism --ddi-risk --dose-mg --export-ddi-csv --export-ddi-json`, the GUI **Section 3B** DDI panel, and `Ctrl+K`.
 - **Human Efficacious Dose & Redfern hERG Projection (`pbpk_oral.rs`, `Oral PBPK` & `Ctrl+K`)**: `project_human_efficacious_dose` and `summarize_dataset_dose_projections` solve nonlinear `QD` / `BID` Minimal Efficacious Doses (`MED` @ configurable trough `RO%` across Plasma or Brain ISF), Amidon Dose Number `Do`, and Redfern `hERG` unbound safety margins with CLI (`pbpk --dose-proj --target-ro --compartment --export-csv --export-json`), GUI panel/table, and `Ctrl+K` projection action.
 - **MMP Transform Aggregation (`mmp.rs`, `MatchedPairs` & `Ctrl+K`)**: `aggregate_mmp_transforms` groups recurring R-group and core bioisostere rules across targets (`mean ± SD` `ΔpAct`, `ΔcLogP`, `ΔLLE`, `ΔQED`, `ΔESOL`, `ΔSA`, potency-gain hit-rate) with CLI (`mmp --transforms --export-csv --export-json`), GUI **Transform Rules** toggle, and `Ctrl+K` Pareto filter toggle.
 - **Oral PBPK Conservation (`pbpk_oral.rs`)**: Closed-system zero-elimination mass across `y[0..=18]` conserves dosed nmol to `< 1e-6` nmol, with brain partitioning `V_u,brain = V_brain / fu_brain` and supersaturated luminal weak-base precipitation above `c_sat_si_nm`.

@@ -127,9 +127,11 @@ pub use covalent_warhead::{
     ReactivityWindow, TargetResidue, WarheadReversibility, WarheadSwapCandidate, KINETIC_GRID_LEN,
 };
 pub use cyp_metabolism::{
-    analyze_cyp_metabolism, evaluate_metabolic_summary, export_metabolites_csv,
-    predict_smartcyp_sites, CypIsoform, CypMetabolismReport, MetabolicDatasetSummary,
-    MetabolicStabilityClass, MetabolismPhase, MetaboliteSpecies, SmartCypSite, SomReactionKind,
+    analyze_cyp_metabolism, evaluate_cyp_ddi_risk, evaluate_metabolic_summary,
+    export_ddi_risk_csv, export_metabolites_csv, predict_smartcyp_sites,
+    summarize_dataset_ddi_risk, CypDdiRiskReport, CypIsoform, CypIsoformDdiAssessment,
+    CypMetabolismReport, DdiRiskTier, MetabolicDatasetSummary, MetabolicStabilityClass,
+    MetabolismPhase, MetaboliteSpecies, SmartCypSite, SomReactionKind,
 };
 pub use de_novo_gen::{
     evolve_de_novo_molecules, export_de_novo_candidates_csv, format_de_novo_3d_sdf,
