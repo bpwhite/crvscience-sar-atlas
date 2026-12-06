@@ -80,8 +80,9 @@ pub use active_learning::{
     QsarKernelMode, QsarValidationMetrics, SimulatedAlRound, SurrogateModelKind, RF_FEATURE_DIM,
 };
 pub use admet::{
-    evaluate_admet, in_boiled_egg_white, in_boiled_egg_yolk, AdmetProfile, BoiledEggRegion,
-    HergRisk, SolubilityClass,
+    evaluate_admet, evaluate_dcs_and_safety, export_dcs_safety_csv, in_boiled_egg_white,
+    in_boiled_egg_yolk, summarize_dataset_dcs_safety, AdmetProfile, BoiledEggRegion,
+    DcsAndSafetyAudit, DcsClass, DiliRiskTier, HergRisk, SolubilityClass,
 };
 pub use alerts::{scan_structural_alerts, AlertSeverity, StructuralAlertMatch};
 pub use allosteric_pocket::{

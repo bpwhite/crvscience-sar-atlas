@@ -111,7 +111,8 @@ use sar_core::{
     export_campaign_scorecard_csv, export_lead_dossier_html, export_lead_dossier_svg, CampaignScorecardSummary,
     CampaignTargetProfile, LeadCampaignDossier, DOSSIER_PILLAR_LABELS, analyze_covalent_warheads_and_swaps,
     analyze_cyp_metabolism, analyze_pka_and_protomers, bondi_vdw_radius, build_curated_prodrug_parent,
-    evaluate_cyp_ddi_risk, export_ddi_risk_csv, summarize_dataset_ddi_risk,
+    evaluate_cyp_ddi_risk, evaluate_dcs_and_safety, export_dcs_safety_csv, export_ddi_risk_csv,
+    summarize_dataset_dcs_safety, summarize_dataset_ddi_risk,
     build_curated_ro3_seed_molecule, design_macrocycles, design_prodrugs, export_dataset_pbpk_csv,
     export_dose_projection_csv, export_dose_projection_json, export_grown_fragments_csv,
     export_macrocycles_csv, export_pbpk_timecourse_csv, export_prodrugs_csv, format_prodrugs_sdf,
@@ -837,6 +838,12 @@ pub struct SarAtlasGuiApp {
     cyp_ddi_export_csv_buf: String,
     cyp_ddi_export_json_buf: String,
 
+    // Butler & Dressman (2010) DCS & Preclinical Organ-Safety Audit state
+    admet_show_dcs_panel: bool,
+    admet_dcs_dose_mg: f32,
+    admet_dcs_export_csv_buf: String,
+    admet_dcs_export_json_buf: String,
+
     // Terminal-Pair RCM & Lactam Macrocyclizer + 3D Preorganization Entropy Studio state
     macro_use_sketcher_parent: bool,
     macro_pair_idx: usize,
@@ -1434,6 +1441,10 @@ impl SarAtlasGuiApp {
             cyp_ddi_dose_mg: 50.0,
             cyp_ddi_export_csv_buf: "cyp_ich_m12_ddi_risk.csv".to_string(),
             cyp_ddi_export_json_buf: "cyp_ich_m12_ddi_risk.json".to_string(),
+            admet_show_dcs_panel: true,
+            admet_dcs_dose_mg: 100.0,
+            admet_dcs_export_csv_buf: "admet_dcs_dili_safety.csv".to_string(),
+            admet_dcs_export_json_buf: "admet_dcs_dili_safety.json".to_string(),
             macro_use_sketcher_parent: false,
             macro_pair_idx: 0,
             macro_reaction_filter: 0,
@@ -5199,6 +5210,132 @@ impl SarAtlasGuiApp {
         if let Some(sel) = next_sel {
             self.select_active_lead(sel);
         }
+
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.admet_show_dcs_panel, "");
+                ui.label(
+                    RichText::new(
+                        "Butler & Dressman (2010) DCS Developability & FDA DILI / CAD / BSEP Organ-Safety Audit",
+                    )
+                    .strong()
+                    .size(13.5),
+                );
+                ui.separator();
+                ui.label("Daily Dose (mg):");
+                ui.add(
+                    egui::DragValue::new(&mut self.admet_dcs_dose_mg)
+                        .range(1.0..=1000.0)
+                        .speed(5.0)
+                        .suffix(" mg"),
+                );
+                if ui.small_button("Export DCS/Safety CSV").clicked() {
+                    let rows = summarize_dataset_dcs_safety(
+                        &self.ds.mols,
+                        &self.ds.profiles,
+                        &self.ds.admet,
+                        self.admet_dcs_dose_mg as f64,
+                    );
+                    let out = self.admet_dcs_export_csv_buf.trim().to_string();
+                    if !out.is_empty() {
+                        match std::fs::write(&out, export_dcs_safety_csv(&rows)) {
+                            Ok(()) => {
+                                self.status_banner = format!(
+                                    "Exported DCS & Organ-Safety CSV ({} compounds) -> {out}",
+                                    rows.len()
+                                );
+                            }
+                            Err(e) => {
+                                self.status_banner = format!("DCS CSV write error: {e}");
+                            }
+                        }
+                    }
+                }
+                if ui.small_button("Export DCS/Safety JSON").clicked() {
+                    let rows = summarize_dataset_dcs_safety(
+                        &self.ds.mols,
+                        &self.ds.profiles,
+                        &self.ds.admet,
+                        self.admet_dcs_dose_mg as f64,
+                    );
+                    let out = self.admet_dcs_export_json_buf.trim().to_string();
+                    if !out.is_empty() {
+                        match serde_json::to_string_pretty(&rows) {
+                            Ok(js) => match std::fs::write(&out, js) {
+                                Ok(()) => {
+                                    self.status_banner = format!(
+                                        "Exported DCS & Organ-Safety JSON ({} compounds) -> {out}",
+                                        rows.len()
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_banner = format!("DCS JSON write error: {e}");
+                                }
+                            },
+                            Err(e) => {
+                                self.status_banner = format!("DCS JSON serialize error: {e}");
+                            }
+                        }
+                    }
+                }
+            });
+
+            if self.admet_show_dcs_panel && self.selected_mol < self.ds.mols.len() {
+                let i = self.selected_mol;
+                let audit = evaluate_dcs_and_safety(
+                    &self.ds.mols[i],
+                    &self.ds.profiles[i],
+                    &self.ds.admet[i],
+                    self.admet_dcs_dose_mg as f64,
+                );
+                let [dr, dg, db] = audit.dcs_class.rgb();
+                let [lr, lg, lb] = audit.dili_risk.rgb();
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            audit.name,
+                            audit.dcs_class.label()
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(dr, dg, db)),
+                    );
+                    ui.separator();
+                    ui.monospace(format!(
+                        "FaSSIF {:.1} ug/mL | Peff {:.2}e-4 cm/s | Do500 {:.2} | SLAD {:.1} mg",
+                        audit.fassif_solubility_ug_ml,
+                        audit.peff_1e4_cm_s,
+                        audit.dose_number_do500,
+                        audit.slad_mg
+                    ));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("FDA DILI: {}", audit.dili_risk.label()))
+                            .strong()
+                            .color(Color32::from_rgb(lr, lg, lb)),
+                    );
+                    ui.monospace(format!(
+                        "Rule-of-2: {} | CAD Phospholipidosis: {} | BSEP: {} | Safety Score: {:.1}/100",
+                        if audit.dili_rule_of_two_risk { "RISK" } else { "PASS" },
+                        if audit.phospholipidosis_cad_risk { "RISK" } else { "OK" },
+                        if audit.bsep_cholestasis_risk { "RISK" } else { "OK" },
+                        audit.composite_safety_score
+                    ));
+                });
+                ui.small(format!(
+                    "Formulation Strategy: {} | Reactive Alerts: {}",
+                    audit.formulation_strategy,
+                    if audit.dili_structural_alerts.is_empty() {
+                        "None".to_string()
+                    } else {
+                        audit.dili_structural_alerts.join(", ")
+                    }
+                ));
+            }
+        });
     }
 
     fn render_bioisostere_tab(&mut self, ui: &mut egui::Ui) {
@@ -18749,6 +18886,7 @@ impl SarAtlasGuiApp {
             LoadBenchmark26,
             ProjectHumanDoseMed,
             AuditCypDdiRisk,
+            AuditDcsSafety,
         }
 
         let q = self.cmd_palette_query.trim().to_ascii_lowercase();
@@ -18788,6 +18926,7 @@ impl SarAtlasGuiApp {
             ("benchmark 26 reload dataset", 72, PaletteEntry::LoadBenchmark26),
             ("pbpk med human efficacious dose herg margin projection ivive", 76, PaletteEntry::ProjectHumanDoseMed),
             ("cyp ddi ich m12 fda aucr tdi mbi metabolism perpetrator victim risk", 76, PaletteEntry::AuditCypDdiRisk),
+            ("admet dcs butler dressman slad fassif dili rule of two cad phospholipidosis bsep safety", 76, PaletteEntry::AuditDcsSafety),
         ] {
             if !tokens.is_empty() && tokens.iter().all(|tk| kw.contains(tk)) {
                 matches.push((sc_base, act));
@@ -18991,6 +19130,17 @@ impl SarAtlasGuiApp {
                                         activate_idx = Some(idx);
                                     }
                                 }
+                                PaletteEntry::AuditDcsSafety => {
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            "[ADMET Action]  Butler & Dressman DCS Developability & FDA DILI/CAD/BSEP Audit",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate_idx = Some(idx);
+                                    }
+                                }
                             }
                         }
                     });
@@ -19042,6 +19192,13 @@ impl SarAtlasGuiApp {
                         self.navigate_to_tab(WorkbenchTab::CypAndMetabolites);
                         self.status_banner =
                             "Opened FDA / ICH M12 (2024) CYP3A4/2D6/2C9 DDI Risk & AUCR Assessment."
+                                .to_string();
+                    }
+                    PaletteEntry::AuditDcsSafety => {
+                        self.admet_show_dcs_panel = true;
+                        self.navigate_to_tab(WorkbenchTab::AdmetBoiledEgg);
+                        self.status_banner =
+                            "Opened Butler & Dressman (2010) DCS Developability & FDA DILI / CAD / BSEP Organ-Safety Audit."
                                 .to_string();
                     }
                 }

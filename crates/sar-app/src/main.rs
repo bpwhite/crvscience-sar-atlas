@@ -99,7 +99,9 @@ use sar_core::{
     export_protac_candidates_csv, export_warhead_swaps_csv, E3RecruiterKind, compile_smarts,
     compute_2d_coords, evaluate_3d_summary_profile, evaluate_physiological_pka_74, export_3d_overlay_hits_csv,
     format_3d_conformer_sdf, format_3d_overlay_sdf, generate_3d_conformer_ensemble, screen_3d_overlay_library,
-    ConformerGenConfig, detect_and_align_series_mcs, dissect_brics, evaluate_admet, evaluate_synthetic_accessibility,
+    ConformerGenConfig, detect_and_align_series_mcs, dissect_brics, evaluate_admet,
+    evaluate_dcs_and_safety, evaluate_synthetic_accessibility, export_dcs_safety_csv,
+    summarize_dataset_dcs_safety,
     export_brics_hybrids_csv, export_series_mcs_csv, fetch_chembl_target_series, fetch_pubchem_bioassay_aid,
     fetch_pubchem_compounds_by_identifiers, find_pairwise_mcs, format_sdf_dataset, generate_bioisosteres,
     load_benchmark_26, load_project_auto, match_smarts, molecule_to_smiles, pack_gpu_scene,
@@ -1205,6 +1207,18 @@ enum Commands {
     Admet {
         #[arg(short, long)]
         input: Option<PathBuf>,
+        /// Run Butler & Dressman (2010) DCS developability & FDA DILI/CAD/BSEP organ-safety audit.
+        #[arg(long, default_value_t = false)]
+        dcs_safety: bool,
+        /// Daily oral dose in mg used for DCS Do_500, SLAD, and Chen et al. DILI Rule-of-Two (default 100 mg).
+        #[arg(long, default_value_t = 100.0)]
+        dose_mg: f64,
+        /// Optional path to export DCS & Preclinical Organ-Safety Audit as CSV.
+        #[arg(long)]
+        export_dcs_csv: Option<PathBuf>,
+        /// Optional path to export DCS & Preclinical Organ-Safety Audit as JSON.
+        #[arg(long)]
+        export_dcs_json: Option<PathBuf>,
     },
     /// Enumerate & multiparameter-rank tactical Meanwell (2011) bioisosteric analogs of `--smiles` or `--id`.
     Bioisosteres {
@@ -6100,21 +6114,91 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                 pk.tautomer_count
             );
         }
-        Commands::Admet { input } => {
+        Commands::Admet {
+            input,
+            dcs_safety,
+            dose_mg,
+            export_dcs_csv,
+            export_dcs_json,
+        } => {
             let ds = load_dataset_or_project(input.as_ref(), 0.30, 6.0);
-            for (i, m) in ds.mols.iter().enumerate() {
-                let ad = &ds.admet[i];
-                let sa = &ds.synth_access[i];
+            if dcs_safety || export_dcs_csv.is_some() || export_dcs_json.is_some() {
+                let rows = summarize_dataset_dcs_safety(&ds.mols, &ds.profiles, &ds.admet, dose_mg);
                 println!(
-                    "{:<22} {:<12} SA {:>4.2} | LogS {:>6.2} | {:<18} | 3/75 {} | hERG {}",
-                    m.name,
-                    m.target,
-                    sa.sa_score,
-                    ad.esol_logs,
-                    ad.boiled_egg.label(),
-                    if ad.pfizer_3_75_pass { "PASS" } else { "RISK" },
-                    ad.herg_risk.label()
+                    "Butler & Dressman (2010) DCS & Preclinical Organ-Safety Audit (Dose = {:.1} mg/day, n = {})",
+                    dose_mg,
+                    rows.len()
                 );
+                println!(
+                    "{:<22} {:<7} {:>8} {:>6} {:>7} | {:<8} | {:<4} {:<4} | Score",
+                    "Compound", "DCS", "FaSSIF", "Peff", "SLAD", "DILI", "CAD", "BSEP"
+                );
+                for r in &rows {
+                    println!(
+                        "{:<22} {:<7} {:>8.1} {:>6.2} {:>7.1} | {:<8} | {:<4} {:<4} | {:>5.1}",
+                        r.name,
+                        r.dcs_class.short_label(),
+                        r.fassif_solubility_ug_ml,
+                        r.peff_1e4_cm_s,
+                        r.slad_mg,
+                        r.dili_risk.label(),
+                        if r.phospholipidosis_cad_risk { "RISK" } else { "OK" },
+                        if r.bsep_cholestasis_risk { "RISK" } else { "OK" },
+                        r.composite_safety_score
+                    );
+                }
+                if let Some(csv_path) = export_dcs_csv {
+                    let csv = export_dcs_safety_csv(&rows);
+                    if let Err(e) = std::fs::write(&csv_path, csv) {
+                        eprintln!("Failed to write DCS/Safety CSV {}: {e}", csv_path.display());
+                        std::process::exit(1);
+                    }
+                    println!(
+                        "Exported DCS & Preclinical Organ-Safety CSV ({} rows) -> {}",
+                        rows.len(),
+                        csv_path.display()
+                    );
+                }
+                if let Some(json_path) = export_dcs_json {
+                    match serde_json::to_string_pretty(&rows) {
+                        Ok(js) => {
+                            if let Err(e) = std::fs::write(&json_path, js) {
+                                eprintln!(
+                                    "Failed to write DCS/Safety JSON {}: {e}",
+                                    json_path.display()
+                                );
+                                std::process::exit(1);
+                            }
+                            println!(
+                                "Exported DCS & Preclinical Organ-Safety JSON ({} rows) -> {}",
+                                rows.len(),
+                                json_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to serialize DCS/Safety JSON: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            } else {
+                for (i, m) in ds.mols.iter().enumerate() {
+                    let ad = &ds.admet[i];
+                    let sa = &ds.synth_access[i];
+                    let dcs = evaluate_dcs_and_safety(m, &ds.profiles[i], ad, dose_mg);
+                    println!(
+                        "{:<22} {:<12} SA {:>4.2} | LogS {:>6.2} | {:<7} | {:<18} | 3/75 {} | hERG {} | DILI {}",
+                        m.name,
+                        m.target,
+                        sa.sa_score,
+                        ad.esol_logs,
+                        dcs.dcs_class.short_label(),
+                        ad.boiled_egg.label(),
+                        if ad.pfizer_3_75_pass { "PASS" } else { "RISK" },
+                        ad.herg_risk.label(),
+                        dcs.dili_risk.label()
+                    );
+                }
             }
         }
         Commands::Bioisosteres { smiles, id, input } => {

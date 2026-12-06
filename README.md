@@ -33,8 +33,11 @@
 ## Quick Start & CLI Usage
 
 ```bash
-# Run all 81 offline unit and integration tests across sar-core and sar-app
+# Run all 83 offline unit and integration tests across sar-core and sar-app
 cargo test --workspace --release
+
+# Run Butler & Dressman (2010) DCS developability & FDA DILI / Ploemen CAD / Pedersen BSEP organ-safety audit
+cargo run --release -- admet --dcs-safety --dose-mg 100 --export-dcs-csv admet_dcs_dili_safety.csv --export-dcs-json admet_dcs_dili_safety.json
 
 # Run FDA / ICH M12 (2024) Static & Mechanistic CYP3A4/2D6/2C9 DDI risk assessment (R1, R1,gut, R2 TDI, AUCR & victim risk)
 cargo run --release -- metabolism --ddi-risk --dose-mg 50 --export-ddi-csv cyp_ich_m12_ddi.csv --export-ddi-json cyp_ich_m12_ddi.json
@@ -134,7 +137,8 @@ See [`CITATION.cff`](CITATION.cff) for machine-readable BibTeX/CFF metadata, [`d
 
 ## Verification & Validation Telemetry
 
-- **Workspace Suite**: `cargo test --workspace --release` (`81 passed; 0 failed`: `67` `sar-core` unit tests, `3` `headless_validation` benchmarks, `11` `sar-app` unit/GUI tests).
+- **Workspace Suite**: `cargo test --workspace --release` (`83 passed; 0 failed`: `69` `sar-core` unit tests, `3` `headless_validation` benchmarks, `11` `sar-app` unit/GUI tests).
+- **Butler & Dressman (2010) DCS Developability & Preclinical Organ-Safety Audit (`admet.rs`, `ADMET` & `Ctrl+K`)**: `evaluate_dcs_and_safety` and `summarize_dataset_dcs_safety` compute biorelevant `FaSSIF` solubility, Winiwarter/Sun jejunal `P_eff`, `Do_500`, Solubility-Limited Absorbable Dose (`SLAD`), `DCS` `I`/`IIa`/`IIb`/`III`/`IV` formulation strategy, Chen et al. (2013) FDA `DILI` Rule-of-Two + 6 reactive-metabolite SMARTS alerts, Ploemen (2004) `CAD` phospholipidosis, Pedersen (2013) `BSEP` cholestasis, and a composite `0..=100` safety score, wired to `admet --dcs-safety --dose-mg --export-dcs-csv --export-dcs-json`, the GUI **ADMET** tab, and `Ctrl+K`.
 - **FDA / ICH M12 (2024) CYP DDI Risk Assessment (`cyp_metabolism.rs`, `CYP & Metabolites` & `Ctrl+K`)**: `evaluate_cyp_ddi_risk` and `summarize_dataset_ddi_risk` couple oral `PBPK` unbound exposure (`I_max,u`, `I_max,u,inlet`, `I_gut = Dose / 250 mL`) with structure-derived `CYP3A4`/`2D6`/`2C9` `K_i,u`, mechanism-based inactivation (`R2` TDI/MBI), Fahmi-model probe-substrate `AUCR` (`Midazolam`, `Dextromethorphan`, `S-Warfarin`), and victim single-pathway risk, wired to `metabolism --ddi-risk --dose-mg --export-ddi-csv --export-ddi-json`, the GUI **Section 3B** DDI panel, and `Ctrl+K`.
 - **Human Efficacious Dose & Redfern hERG Projection (`pbpk_oral.rs`, `Oral PBPK` & `Ctrl+K`)**: `project_human_efficacious_dose` and `summarize_dataset_dose_projections` solve nonlinear `QD` / `BID` Minimal Efficacious Doses (`MED` @ configurable trough `RO%` across Plasma or Brain ISF), Amidon Dose Number `Do`, and Redfern `hERG` unbound safety margins with CLI (`pbpk --dose-proj --target-ro --compartment --export-csv --export-json`), GUI panel/table, and `Ctrl+K` projection action.
 - **MMP Transform Aggregation (`mmp.rs`, `MatchedPairs` & `Ctrl+K`)**: `aggregate_mmp_transforms` groups recurring R-group and core bioisostere rules across targets (`mean ± SD` `ΔpAct`, `ΔcLogP`, `ΔLLE`, `ΔQED`, `ΔESOL`, `ΔSA`, potency-gain hit-rate) with CLI (`mmp --transforms --export-csv --export-json`), GUI **Transform Rules** toggle, and `Ctrl+K` Pareto filter toggle.
