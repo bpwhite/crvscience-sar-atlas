@@ -111,8 +111,11 @@ use sar_core::{
     export_campaign_scorecard_csv, export_lead_dossier_html, export_lead_dossier_svg, CampaignScorecardSummary,
     CampaignTargetProfile, LeadCampaignDossier, DOSSIER_PILLAR_LABELS, analyze_covalent_warheads_and_swaps,
     analyze_cyp_metabolism, analyze_pka_and_protomers, bondi_vdw_radius, build_curated_prodrug_parent,
-    evaluate_cyp_ddi_risk, evaluate_dcs_and_safety, export_dcs_safety_csv, export_ddi_risk_csv,
-    summarize_dataset_dcs_safety, summarize_dataset_ddi_risk,
+    evaluate_cyp_ddi_risk, evaluate_dcs_and_safety, export_covalent_pkpd_csv,
+    export_covalent_pkpd_json, export_dcs_safety_csv, export_ddi_risk_csv,
+    simulate_covalent_pkpd_engagement, summarize_dataset_covalent_pkpd,
+    summarize_dataset_dcs_safety, summarize_dataset_ddi_risk, CovalentPkpdConfig,
+    CovalentTargetTurnoverPreset,
     build_curated_ro3_seed_molecule, design_macrocycles, design_prodrugs, export_dataset_pbpk_csv,
     export_dose_projection_csv, export_dose_projection_json, export_grown_fragments_csv,
     export_macrocycles_csv, export_pbpk_timecourse_csv, export_prodrugs_csv, format_prodrugs_sdf,
@@ -812,6 +815,12 @@ pub struct SarAtlasGuiApp {
     cov_rev_filter_mode: u8,
     cov_export_csv_buf: String,
     cov_export_sdf_buf: String,
+    cov_show_pkpd_panel: bool,
+    cov_pkpd_dose_mg: f32,
+    cov_pkpd_target_t_half_h: f32,
+    cov_pkpd_target_te_pct: f32,
+    cov_pkpd_export_csv_buf: String,
+    cov_pkpd_export_json_buf: String,
 
     // PROTAC E3 Recruiter (CRBN/VHL), Exit-Vector Linkerology & bRo5 Chameleonicity state
     protac_use_sketcher_poi: bool,
@@ -1420,6 +1429,12 @@ impl SarAtlasGuiApp {
             cov_rev_filter_mode: 0,
             cov_export_csv_buf: "covalent_warhead_swaps.csv".to_string(),
             cov_export_sdf_buf: "covalent_warhead_swaps.sdf".to_string(),
+            cov_show_pkpd_panel: true,
+            cov_pkpd_dose_mg: 50.0,
+            cov_pkpd_target_t_half_h: 18.0,
+            cov_pkpd_target_te_pct: 80.0,
+            cov_pkpd_export_csv_buf: "covalent_pkpd_turnover.csv".to_string(),
+            cov_pkpd_export_json_buf: "covalent_pkpd_turnover.json".to_string(),
             protac_use_sketcher_poi: false,
             protac_e3_filter: 0,
             protac_exit_vec_idx: 0,
@@ -11726,6 +11741,191 @@ impl SarAtlasGuiApp {
 
                 ui.add_space(6.0);
 
+                // Section 3B: Coupled Oral-PBPK & Protein-Resynthesis Turnover Covalent TE PK/PD Auditor
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.cov_show_pkpd_panel, "");
+                        ui.label(
+                            RichText::new(
+                                "3B. Coupled Oral-PBPK & Protein-Resynthesis Turnover Covalent Target Engagement (TE) PK/PD",
+                            )
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::from_rgb(52, 211, 153)),
+                        );
+                        ui.separator();
+                        for preset in CovalentTargetTurnoverPreset::ALL {
+                            if ui.small_button(preset.label()).clicked() {
+                                self.cov_pkpd_target_t_half_h = preset.half_life_h() as f32;
+                            }
+                        }
+                    });
+
+                    if self.cov_show_pkpd_panel {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Oral Dose (QD):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.cov_pkpd_dose_mg)
+                                    .range(1.0..=1000.0)
+                                    .speed(2.0)
+                                    .suffix(" mg"),
+                            );
+                            ui.label("Target t1/2,deg:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.cov_pkpd_target_t_half_h)
+                                    .range(1.0..=120.0)
+                                    .speed(0.5)
+                                    .suffix(" h"),
+                            );
+                            ui.label("Target Trough TE:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.cov_pkpd_target_te_pct)
+                                    .range(30.0..=95.0)
+                                    .speed(1.0)
+                                    .suffix(" %"),
+                            );
+                            ui.separator();
+                            let pkpd_cfg = CovalentPkpdConfig {
+                                dose_mg: self.cov_pkpd_dose_mg as f64,
+                                target_half_life_h: self.cov_pkpd_target_t_half_h as f64,
+                                target_trough_te_pct: self.cov_pkpd_target_te_pct as f64,
+                                ..CovalentPkpdConfig::default()
+                            };
+                            if ui.small_button("Export PK/PD CSV").clicked() {
+                                let rows = summarize_dataset_covalent_pkpd(&self.ds.mols, &pkpd_cfg);
+                                let out = self.cov_pkpd_export_csv_buf.trim().to_string();
+                                if !out.is_empty() {
+                                    match std::fs::write(&out, export_covalent_pkpd_csv(&rows)) {
+                                        Ok(()) => {
+                                            self.status_banner = format!(
+                                                "Exported Covalent PK/PD CSV ({} compounds) -> {out}",
+                                                rows.len()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status_banner = format!("PK/PD CSV write error: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.small_button("Export PK/PD JSON").clicked() {
+                                let rows = summarize_dataset_covalent_pkpd(&self.ds.mols, &pkpd_cfg);
+                                let out = self.cov_pkpd_export_json_buf.trim().to_string();
+                                if !out.is_empty() {
+                                    match export_covalent_pkpd_json(&rows) {
+                                        Ok(js) => match std::fs::write(&out, js) {
+                                            Ok(()) => {
+                                                self.status_banner = format!(
+                                                    "Exported Covalent PK/PD JSON ({} compounds) -> {out}",
+                                                    rows.len()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.status_banner =
+                                                    format!("PK/PD JSON write error: {e}");
+                                            }
+                                        },
+                                        Err(e) => {
+                                            self.status_banner =
+                                                format!("PK/PD JSON serialize error: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        let pkpd_cfg = CovalentPkpdConfig {
+                            dose_mg: self.cov_pkpd_dose_mg as f64,
+                            target_half_life_h: self.cov_pkpd_target_t_half_h as f64,
+                            target_trough_te_pct: self.cov_pkpd_target_te_pct as f64,
+                            ..CovalentPkpdConfig::default()
+                        };
+                        let pkpd = simulate_covalent_pkpd_engagement(&target_mol, &pkpd_cfg);
+                        let [tr, tg, tb] = pkpd.tier.rgb();
+
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    pkpd.compound_name,
+                                    pkpd.tier.label()
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(tr, tg, tb)),
+                            );
+                            ui.separator();
+                            ui.monospace(format!(
+                                "F_oral {:.1}% | Cu,max {:.1} nM | Day-5 SS Peak {:.1}% / Trough {:.1}% | Washout t50 {:.1} h",
+                                pkpd.f_oral_pct,
+                                pkpd.cmax_u_plasma_nm,
+                                pkpd.ss_peak_te_pct,
+                                pkpd.ss_trough_te_pct,
+                                pkpd.washout_t50_recovery_h
+                            ));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(format!(
+                                "cMED QD ({:.0}% TE) = {:.1} mg | cMED BID = {:.1} mg | TCI SI_cov = {:.0} | 24h GSH Adduct = {:.2}%",
+                                pkpd_cfg.target_trough_te_pct,
+                                pkpd.cmed_qd_mg,
+                                pkpd.cmed_bid_mg,
+                                pkpd.tci_selectivity_index,
+                                pkpd.daily_gsh_adduct_pct
+                            ));
+                        });
+
+                        if pkpd.time_h.len() >= 2 && pkpd.te_pct_curve.len() == pkpd.time_h.len() {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new((ui.available_width() - 8.0).clamp(320.0, 680.0), 86.0),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter_at(rect);
+                            p.rect_filled(rect, 4.0, Color32::from_rgb(10, 15, 28));
+                            let max_t = pkpd.time_h.last().copied().unwrap_or(168.0).max(1.0);
+                            let x_of = |t_h: f32| -> f32 {
+                                rect.left() + 10.0 + (t_h / max_t).clamp(0.0, 1.0) * (rect.width() - 20.0)
+                            };
+                            let y_of = |pct: f32| -> f32 {
+                                rect.bottom() - 14.0 - (pct / 100.0).clamp(0.0, 1.0) * (rect.height() - 24.0)
+                            };
+                            let y_tgt = y_of(self.cov_pkpd_target_te_pct);
+                            p.line_segment(
+                                [Pos2::new(rect.left() + 8.0, y_tgt), Pos2::new(rect.right() - 8.0, y_tgt)],
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(250, 204, 21, 150)),
+                            );
+                            let x_wash = x_of((pkpd.days as f32) * 24.0);
+                            p.line_segment(
+                                [Pos2::new(x_wash, rect.top() + 14.0), Pos2::new(x_wash, rect.bottom() - 12.0)],
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 140)),
+                            );
+                            let pts: Vec<Pos2> = pkpd
+                                .time_h
+                                .iter()
+                                .zip(pkpd.te_pct_curve.iter())
+                                .map(|(&t, &te)| Pos2::new(x_of(t), y_of(te)))
+                                .collect();
+                            p.add(egui::Shape::line(
+                                pts,
+                                Stroke::new(2.0_f32, Color32::from_rgb(tr, tg, tb)),
+                            ));
+                            p.text(
+                                Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
+                                egui::Align2::LEFT_TOP,
+                                format!(
+                                    "5-Day QD ({:.0} mg) + 48h Washout Covalent TE% (Yellow = {:.0}% Target | Vertical = Last Dose)",
+                                    pkpd.dose_mg, self.cov_pkpd_target_te_pct
+                                ),
+                                egui::FontId::monospace(9.5),
+                                Color32::from_rgb(203, 213, 225),
+                            );
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
                 // Section 4: Dataset-Wide Covalent Warhead & Covalentizable Handle Audit
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(
@@ -18887,6 +19087,7 @@ impl SarAtlasGuiApp {
             ProjectHumanDoseMed,
             AuditCypDdiRisk,
             AuditDcsSafety,
+            AuditCovalentPkpd,
         }
 
         let q = self.cmd_palette_query.trim().to_ascii_lowercase();
@@ -18927,6 +19128,7 @@ impl SarAtlasGuiApp {
             ("pbpk med human efficacious dose herg margin projection ivive", 76, PaletteEntry::ProjectHumanDoseMed),
             ("cyp ddi ich m12 fda aucr tdi mbi metabolism perpetrator victim risk", 76, PaletteEntry::AuditCypDdiRisk),
             ("admet dcs butler dressman slad fassif dili rule of two cad phospholipidosis bsep safety", 76, PaletteEntry::AuditDcsSafety),
+            ("covalent pkpd turnover te cmed tci washout btk egfr kras target engagement", 76, PaletteEntry::AuditCovalentPkpd),
         ] {
             if !tokens.is_empty() && tokens.iter().all(|tk| kw.contains(tk)) {
                 matches.push((sc_base, act));
@@ -19141,6 +19343,17 @@ impl SarAtlasGuiApp {
                                         activate_idx = Some(idx);
                                     }
                                 }
+                                PaletteEntry::AuditCovalentPkpd => {
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            "[Covalent Action]  Oral-PBPK & Protein-Turnover Covalent TE PK/PD & cMED Audit",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate_idx = Some(idx);
+                                    }
+                                }
                             }
                         }
                     });
@@ -19199,6 +19412,13 @@ impl SarAtlasGuiApp {
                         self.navigate_to_tab(WorkbenchTab::AdmetBoiledEgg);
                         self.status_banner =
                             "Opened Butler & Dressman (2010) DCS Developability & FDA DILI / CAD / BSEP Organ-Safety Audit."
+                                .to_string();
+                    }
+                    PaletteEntry::AuditCovalentPkpd => {
+                        self.cov_show_pkpd_panel = true;
+                        self.navigate_to_tab(WorkbenchTab::CovalentWarheads);
+                        self.status_banner =
+                            "Opened Coupled Oral-PBPK & Protein-Turnover Covalent Target Engagement (TE) PK/PD & cMED Audit."
                                 .to_string();
                     }
                 }

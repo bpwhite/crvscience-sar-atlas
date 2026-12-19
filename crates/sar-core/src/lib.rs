@@ -124,8 +124,11 @@ pub use conformer3d::{
 };
 pub use covalent_warhead::{
     analyze_covalent_warheads_and_swaps, detect_covalent_warheads, evaluate_covalent_summary,
-    export_warhead_swaps_csv, CovalentDatasetSummary, CovalentWarheadReport, DetectedWarhead,
-    ReactivityWindow, TargetResidue, WarheadReversibility, WarheadSwapCandidate, KINETIC_GRID_LEN,
+    export_covalent_pkpd_csv, export_covalent_pkpd_json, export_warhead_swaps_csv,
+    simulate_covalent_pkpd_engagement, summarize_dataset_covalent_pkpd, CovalentDatasetSummary,
+    CovalentPkpdConfig, CovalentPkpdDatasetRow, CovalentPkpdReport, CovalentPkpdTier,
+    CovalentTargetTurnoverPreset, CovalentWarheadReport, DetectedWarhead, ReactivityWindow,
+    TargetResidue, WarheadReversibility, WarheadSwapCandidate, KINETIC_GRID_LEN,
 };
 pub use cyp_metabolism::{
     analyze_cyp_metabolism, evaluate_cyp_ddi_risk, evaluate_metabolic_summary,
@@ -1776,6 +1779,85 @@ mod tests {
         assert!(rep.optimized_network_dg_kcal <= rep.naive_network_dg_kcal + 1e-6);
         assert!(!rep.nodes.is_empty());
         assert!(export_hbond_network_nodes_csv(&rep).contains("optimal_state"));
+    }
+
+    #[test]
+    fn test_covalent_pkpd_turnover_sustained_engagement_and_cmed_sensitivity() {
+        let mols = load_benchmark_26();
+        let afatinib = mols
+            .iter()
+            .find(|m| m.id == "CHEMBL1173655")
+            .expect("Afatinib present in benchmark_26");
+        let erlotinib = mols
+            .iter()
+            .find(|m| m.id == "CHEMBL553")
+            .expect("Erlotinib present in benchmark_26");
+
+        let cfg_slow = CovalentPkpdConfig {
+            dose_mg: 40.0,
+            target_half_life_h: 24.0,
+            target_trough_te_pct: 80.0,
+            days: 5,
+            dosing_interval_h: 24.0,
+            ..CovalentPkpdConfig::default()
+        };
+        let cfg_fast = CovalentPkpdConfig {
+            target_half_life_h: 6.0,
+            ..cfg_slow
+        };
+
+        let rep_slow = simulate_covalent_pkpd_engagement(afatinib, &cfg_slow);
+        let rep_fast = simulate_covalent_pkpd_engagement(afatinib, &cfg_fast);
+        let rep_rev = simulate_covalent_pkpd_engagement(erlotinib, &cfg_slow);
+
+        assert!(rep_slow.has_warhead);
+        assert!(!rep_rev.has_warhead);
+        assert_eq!(rep_rev.tier, CovalentPkpdTier::NonCovalentReversible);
+        assert!(
+            rep_slow.tci_selectivity_index > 10.0,
+            "Afatinib should yield positive TCI enzymatic-vs-GSH selectivity index"
+        );
+        assert!(
+            rep_slow.ss_trough_te_pct >= rep_fast.ss_trough_te_pct,
+            "Slower target resynthesis (24h vs 6h) must yield higher or equal steady-state trough TE"
+        );
+        assert!(
+            rep_slow.washout_t50_recovery_h > rep_fast.washout_t50_recovery_h,
+            "Slower target resynthesis must extend post-dose washout recovery t50"
+        );
+        assert!(
+            rep_slow.cmed_qd_mg <= rep_fast.cmed_qd_mg + 1e-6,
+            "Slower protein turnover must reduce or preserve cMED QD"
+        );
+        assert!(rep_slow.cmed_bid_mg <= rep_slow.cmed_qd_mg + 1e-6);
+        assert!(!rep_slow.time_h.is_empty());
+        assert_eq!(rep_slow.time_h.len(), rep_slow.te_pct_curve.len());
+    }
+
+    #[test]
+    fn test_covalent_pkpd_dataset_summary_and_csv_json_exports() {
+        let mols = load_benchmark_26();
+        let cfg = CovalentPkpdConfig::default();
+        let rows = summarize_dataset_covalent_pkpd(&mols, &cfg);
+        assert_eq!(rows.len(), mols.len());
+        assert!(rows.iter().any(|r| r.has_warhead && r.tci_selectivity_index > 0.0));
+        assert!(rows.iter().all(|r| {
+            r.ss_trough_te_pct.is_finite()
+                && r.cmed_qd_mg.is_finite()
+                && r.washout_t50_h.is_finite()
+                && r.daily_gsh_adduct_pct.is_finite()
+        }));
+
+        let csv = export_covalent_pkpd_csv(&rows);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), mols.len() + 1);
+        assert!(lines[0].contains("tci_selectivity_index"));
+        assert!(lines[0].contains("cmed_qd_mg"));
+
+        let json = export_covalent_pkpd_json(&rows).expect("covalent PK/PD JSON serializes");
+        let parsed: Vec<CovalentPkpdDatasetRow> =
+            serde_json::from_str(&json).expect("covalent PK/PD JSON round-trips");
+        assert_eq!(parsed.len(), mols.len());
     }
 
     #[test]

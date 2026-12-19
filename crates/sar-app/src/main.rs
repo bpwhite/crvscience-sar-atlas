@@ -86,7 +86,9 @@ use sar_core::{
     DeNovoConfig, DeNovoGoalPreset, build_lead_campaign_dossier, evaluate_campaign_scorecard,
     export_campaign_dossier_html, export_campaign_scorecard_csv, export_lead_dossier_html,
     export_lead_dossier_svg, CampaignTargetProfile, analyze_covalent_warheads_and_swaps, analyze_cyp_metabolism,
-    evaluate_cyp_ddi_risk, export_ddi_risk_csv, summarize_dataset_ddi_risk,
+    evaluate_cyp_ddi_risk, export_covalent_pkpd_csv, export_covalent_pkpd_json, export_ddi_risk_csv,
+    simulate_covalent_pkpd_engagement, summarize_dataset_covalent_pkpd, summarize_dataset_ddi_risk,
+    CovalentPkpdConfig,
     analyze_pka_and_protomers, build_auto_free_wilson_matrix, build_curated_prodrug_parent,
     build_curated_ro3_seed_molecule, compute_kier_flexibility_phi, design_macrocycles, design_prodrugs,
     export_grown_fragments_csv, export_macrocycles_csv, export_metabolites_csv, export_dataset_pbpk_csv,
@@ -1024,6 +1026,24 @@ enum Commands {
         /// Optional MDL V2000 `.sdf` output path for the enumerated reversible/irreversible warhead swap series.
         #[arg(long)]
         export_swaps_sdf: Option<PathBuf>,
+        /// Run coupled Oral-PBPK + protein-resynthesis turnover (`t_1/2,deg`) covalent Target Engagement (`TE`) PK/PD & cMED audit.
+        #[arg(long, default_value_t = false)]
+        pkpd: bool,
+        /// Oral dose (`mg`, QD) used for coupled covalent PK/PD target-engagement simulation.
+        #[arg(long, default_value_t = 50.0)]
+        dose_mg: f64,
+        /// Target protein resynthesis half-life `t_1/2,deg` (`hours`, e.g. 18h EGFR, 24h BTK/KRAS, 12h JAK3).
+        #[arg(long, default_value_t = 18.0)]
+        target_half_life_h: f64,
+        /// Target steady-state trough covalent occupancy (`%`) for cMED QD/BID optimization.
+        #[arg(long, default_value_t = 80.0)]
+        target_te: f64,
+        /// Optional `.csv` output path for coupled covalent PK/PD turnover & cMED audit.
+        #[arg(long)]
+        export_pkpd_csv: Option<PathBuf>,
+        /// Optional `.json` output path for coupled covalent PK/PD turnover & cMED audit.
+        #[arg(long)]
+        export_pkpd_json: Option<PathBuf>,
     },
     /// Generate Distance-Geometry + `MMFF-lite` 3D conformers and run `USR`/`USRCAT` + `ROCS` 3D shape-electrostatic overlay screening.
     #[command(name = "3d-overlay")]
@@ -5032,8 +5052,21 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
             conc_nm,
             export_csv,
             export_swaps_sdf,
+            pkpd,
+            dose_mg,
+            target_half_life_h,
+            target_te,
+            export_pkpd_csv,
+            export_pkpd_json,
         } => {
             let ds = load_dataset_or_project(input.as_ref(), 0.30, 6.0);
+            let run_pkpd = pkpd || export_pkpd_csv.is_some() || export_pkpd_json.is_some();
+            let pkpd_cfg = CovalentPkpdConfig {
+                dose_mg,
+                target_half_life_h,
+                target_trough_te_pct: target_te,
+                ..CovalentPkpdConfig::default()
+            };
             if smiles.is_some() || id.is_some() {
                 let target_mol = if let Some(ref smi) = smiles {
                     let mut m = parse_smiles(smi).unwrap_or_else(|e| {
@@ -5106,6 +5139,62 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                     }
                 }
 
+                if run_pkpd {
+                    let pkpd_rep = simulate_covalent_pkpd_engagement(&target_mol, &pkpd_cfg);
+                    println!(
+                        "--- Coupled Oral-PBPK & Protein-Turnover Covalent TE PK/PD ({:.1} mg QD | t1/2,deg = {:.1} h | Target TE {:.0}%) ---",
+                        pkpd_rep.dose_mg, pkpd_rep.target_half_life_h, pkpd_cfg.target_trough_te_pct
+                    );
+                    println!(
+                        "  Oral PBPK        : F_oral = {:.1}% | Cu,max = {:.1} nM | AUC_u,24h = {:.1} nM*h | PK t1/2 = {:.1} h",
+                        pkpd_rep.f_oral_pct,
+                        pkpd_rep.cmax_u_plasma_nm,
+                        pkpd_rep.auc_u_24h_nm_hr,
+                        pkpd_rep.pk_t_half_h
+                    );
+                    println!(
+                        "  Target Engage    : Day1 {:.1}%/{:.1}% -> SS Peak {:.1}% / Trough {:.1}% (Mean {:.1}%) | Washout t50 = {:.1} h",
+                        pkpd_rep.day1_peak_te_pct,
+                        pkpd_rep.day1_trough_te_pct,
+                        pkpd_rep.ss_peak_te_pct,
+                        pkpd_rep.ss_trough_te_pct,
+                        pkpd_rep.ss_mean_te_pct,
+                        pkpd_rep.washout_t50_recovery_h
+                    );
+                    println!(
+                        "  TCI Selectivity  : SI_cov (kinact/KI / kGSH) = {:.0} | 24h GSH Adduct = {:.2}% | cMED QD = {:.1} mg | BID = {:.1} mg | Tier: {}",
+                        pkpd_rep.tci_selectivity_index,
+                        pkpd_rep.daily_gsh_adduct_pct,
+                        pkpd_rep.cmed_qd_mg,
+                        pkpd_rep.cmed_bid_mg,
+                        pkpd_rep.tier.label()
+                    );
+                    if let Some(ref p_csv) = export_pkpd_csv {
+                        let single_rows =
+                            summarize_dataset_covalent_pkpd(std::slice::from_ref(&target_mol), &pkpd_cfg);
+                        if let Err(e) = std::fs::write(p_csv, export_covalent_pkpd_csv(&single_rows)) {
+                            eprintln!("Failed to write covalent PK/PD CSV: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("Exported covalent PK/PD CSV -> {}", p_csv.display());
+                    }
+                    if let Some(ref p_json) = export_pkpd_json {
+                        match serde_json::to_string_pretty(&pkpd_rep) {
+                            Ok(js) => {
+                                if let Err(e) = std::fs::write(p_json, js) {
+                                    eprintln!("Failed to write covalent PK/PD JSON: {e}");
+                                    std::process::exit(1);
+                                }
+                                println!("Exported covalent PK/PD JSON -> {}", p_json.display());
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to serialize covalent PK/PD JSON: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+
                 println!(
                     "--- Enumerated Reversible & Irreversible Covalent Warhead Swap Panel ({}) ---",
                     rep.swaps.len()
@@ -5142,6 +5231,56 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                         mols.len(),
                         sdf_out.display()
                     );
+                }
+            } else if run_pkpd {
+                let rows = summarize_dataset_covalent_pkpd(&ds.mols, &pkpd_cfg);
+                println!(
+                    "=== SAR-Atlas v3.8.0 Coupled Oral-PBPK & Protein-Turnover Covalent TE PK/PD Audit ({} compounds | {:.1} mg QD | t1/2,deg {:.1} h | Target TE {:.0}%) ===",
+                    rows.len(),
+                    pkpd_cfg.dose_mg,
+                    pkpd_cfg.target_half_life_h,
+                    pkpd_cfg.target_trough_te_pct
+                );
+                println!(
+                    "  {:<22} {:<16} | {:>5} | {:>7} | {:>7} | {:>6} | {:>7} | {:>6} | {}",
+                    "NAME", "WARHEAD", "F%", "SS_PK%", "SS_TR%", "t50h", "SI_cov", "cMED", "TIER"
+                );
+                for r in &rows {
+                    let wh: String = r.warhead_name.chars().take(16).collect();
+                    println!(
+                        "  {:<22} {:<16} | {:>5.1} | {:>7.1} | {:>7.1} | {:>6.1} | {:>7.0} | {:>6.1} | {}",
+                        r.name,
+                        wh,
+                        r.f_oral_pct,
+                        r.ss_peak_te_pct,
+                        r.ss_trough_te_pct,
+                        r.washout_t50_h,
+                        r.tci_selectivity_index,
+                        r.cmed_qd_mg,
+                        r.tier.short_label()
+                    );
+                }
+                if let Some(ref p_csv) = export_pkpd_csv {
+                    if let Err(e) = std::fs::write(p_csv, export_covalent_pkpd_csv(&rows)) {
+                        eprintln!("Failed to write covalent PK/PD CSV: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Exported dataset covalent PK/PD CSV -> {}", p_csv.display());
+                }
+                if let Some(ref p_json) = export_pkpd_json {
+                    match export_covalent_pkpd_json(&rows) {
+                        Ok(js) => {
+                            if let Err(e) = std::fs::write(p_json, js) {
+                                eprintln!("Failed to write covalent PK/PD JSON: {e}");
+                                std::process::exit(1);
+                            }
+                            println!("Exported dataset covalent PK/PD JSON -> {}", p_json.display());
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to serialize covalent PK/PD JSON: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             } else {
                 println!(

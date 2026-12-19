@@ -35,12 +35,14 @@ use crate::alerts::scan_structural_alerts;
 use crate::conformer3d::compute_gasteiger_charges;
 use crate::layout2d::compute_2d_coords;
 use crate::mol::{Atom, Bond, BondOrder, Element, Hybridization, Molecule};
+use crate::pbpk_oral::{simulate_oral_pbpk, DosingRegimen, PbpkDosingConfig, PrandialState};
 use crate::physchem::evaluate_physchem;
 use crate::pka_protomer::evaluate_physiological_pka_74;
 use crate::rgroup_table::{predict_best_free_wilson, FreeWilsonMatrix};
 use crate::sketcher::molecule_to_smiles;
 use crate::synth_access::evaluate_synthetic_accessibility;
 use crate::DatasetAnalysis;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -1765,4 +1767,725 @@ pub fn export_warhead_swaps_csv(swaps: &[WarheadSwapCandidate]) -> String {
         ));
     }
     out
+}
+
+/// Curated target-protein resynthesis turnover half-lives (`t_1/2,deg`, hours) for
+/// Singh / Krippendorff / Strelow in-vivo covalent target engagement (`TE`) PK/PD modeling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CovalentTargetTurnoverPreset {
+    /// Bruton's tyrosine kinase (`BTK` Cys481, `t_1/2,deg ~ 24 h` — ibrutinib / acalabrutinib).
+    Btk24h,
+    /// Epidermal growth factor receptor (`EGFR` Cys797, `t_1/2,deg ~ 18 h` — afatinib / osimertinib).
+    Egfr18h,
+    /// Mutant `KRAS` G12C (`t_1/2,deg ~ 24 h` — sotorasib / adagrasib).
+    KrasG12c24h,
+    /// Janus kinase 3 (`JAK3` Cys909, `t_1/2,deg ~ 12 h` — ritlecitinib).
+    Jak3_12h,
+    /// Rapid-resynthesis metabolic/signaling enzyme (`t_1/2,deg ~ 6 h`).
+    FastTurnover6h,
+}
+
+impl CovalentTargetTurnoverPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Egfr18h,
+        Self::Btk24h,
+        Self::KrasG12c24h,
+        Self::Jak3_12h,
+        Self::FastTurnover6h,
+    ];
+
+    pub fn half_life_h(self) -> f64 {
+        match self {
+            Self::Btk24h => 24.0,
+            Self::Egfr18h => 18.0,
+            Self::KrasG12c24h => 24.0,
+            Self::Jak3_12h => 12.0,
+            Self::FastTurnover6h => 6.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Btk24h => "BTK Cys481 (t1/2 = 24 h)",
+            Self::Egfr18h => "EGFR Cys797 (t1/2 = 18 h)",
+            Self::KrasG12c24h => "KRAS G12C (t1/2 = 24 h)",
+            Self::Jak3_12h => "JAK3 Cys909 (t1/2 = 12 h)",
+            Self::FastTurnover6h => "Fast-Turnover Target (t1/2 = 6 h)",
+        }
+    }
+}
+
+/// Translational in-vivo Targeted Covalent Inhibitor (`TCI`) PK/PD readiness tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CovalentPkpdTier {
+    /// Achieves target steady-state trough `TE`, high enzymatic-vs-GSH selectivity (`SI >= 1000`), and low cMED (`<= 150 mg`).
+    ClinicalTciCandidate,
+    /// Achieves target steady-state trough `TE`, but intrinsic electrophilic reactivity (`SI < 1000` or GSH burden `> 15%`) warrants attenuation.
+    PotentMonitorReactivity,
+    /// Warhead present, but oral exposure or rapid protein resynthesis prevents achieving target trough `TE` at `<= 150 mg QD`.
+    TurnoverOrExposureLimited,
+    /// No covalent electrophile detected; target engagement reflects reversible equilibrium occupancy only.
+    NonCovalentReversible,
+}
+
+impl CovalentPkpdTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClinicalTciCandidate => "Clinical TCI Candidate (Sustained TE + High SI)",
+            Self::PotentMonitorReactivity => "Potent TE — Monitor GSH/Off-Target Reactivity",
+            Self::TurnoverOrExposureLimited => "Turnover- or Exposure-Limited Covalent TE",
+            Self::NonCovalentReversible => "Non-Covalent Reversible (PK-Driven Occupancy)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ClinicalTciCandidate => "Clinical TCI",
+            Self::PotentMonitorReactivity => "Monitor React.",
+            Self::TurnoverOrExposureLimited => "Exposure/Turn.",
+            Self::NonCovalentReversible => "Non-Covalent",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::ClinicalTciCandidate => [52, 211, 153],      // Emerald
+            Self::PotentMonitorReactivity => [251, 191, 36],   // Amber
+            Self::TurnoverOrExposureLimited => [248, 113, 113],// Coral Red
+            Self::NonCovalentReversible => [148, 163, 184],    // Slate
+        }
+    }
+}
+
+/// Configuration for coupled Oral-PBPK + Protein-Turnover Covalent Target Engagement (`TE`) PK/PD simulation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CovalentPkpdConfig {
+    /// Oral dose per administration (`mg`, default `50.0`).
+    pub dose_mg: f64,
+    /// Target protein degradation/resynthesis half-life `t_1/2,deg` (`hours`, default `18.0` for EGFR).
+    pub target_half_life_h: f64,
+    /// Desired steady-state trough target engagement (`%`, default `80.0%`).
+    pub target_trough_te_pct: f64,
+    /// Number of repeat dosing days prior to the 48 h washout recovery window (`1..=10`, default `5`).
+    pub days: usize,
+    /// Dosing interval in hours (`24.0` = QD, `12.0` = BID; default `24.0`).
+    pub dosing_interval_h: f64,
+    /// Gastrointestinal prandial state passed to `simulate_oral_pbpk`.
+    pub prandial: PrandialState,
+}
+
+impl Default for CovalentPkpdConfig {
+    fn default() -> Self {
+        Self {
+            dose_mg: 50.0,
+            target_half_life_h: 18.0,
+            target_trough_te_pct: 80.0,
+            days: 5,
+            dosing_interval_h: 24.0,
+            prandial: PrandialState::Fasted,
+        }
+    }
+}
+
+/// Coupled Oral-PBPK + Singh/Krippendorff/Strelow Protein-Turnover Covalent Target Engagement PK/PD Report.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CovalentPkpdReport {
+    pub compound_id: String,
+    pub compound_name: String,
+    pub target_name: String,
+    pub has_warhead: bool,
+    pub primary_warhead_name: String,
+    pub reversibility: WarheadReversibility,
+    pub window: ReactivityWindow,
+    pub dose_mg: f64,
+    pub target_half_life_h: f64,
+    pub k_deg_per_h: f64,
+    pub dosing_interval_h: f64,
+    pub days: usize,
+    pub f_oral_pct: f64,
+    pub cmax_u_plasma_nm: f64,
+    pub auc_u_24h_nm_hr: f64,
+    pub pk_t_half_h: f64,
+    pub ki_nm: f64,
+    pub k_inact_per_min: f64,
+    pub kinact_over_ki_m_inv_s_inv: f64,
+    /// Second-order intrinsic glutathione reactivity constant `k_GSH (M^-1 s^-1)` at `5 mM` GSH.
+    pub k_gsh_second_order_m_inv_s_inv: f64,
+    /// Intrinsic TCI Selectivity Index `SI_cov = (k_inact / K_I) / k_GSH` (Flanagan 2014 / Dahal 2020).
+    pub tci_selectivity_index: f64,
+    pub day1_peak_te_pct: f64,
+    pub day1_trough_te_pct: f64,
+    pub ss_peak_te_pct: f64,
+    pub ss_trough_te_pct: f64,
+    pub ss_mean_te_pct: f64,
+    /// Post-dose washout time (`h`) required for covalent occupancy to decline to `50%` of final-day peak.
+    pub washout_t50_recovery_h: f64,
+    /// Estimated 24-hour cumulative off-target physiological thiol / `GSH` adduct burden (`%`).
+    pub daily_gsh_adduct_pct: f64,
+    /// Minimal Efficacious Covalent Dose (`cMED QD`, `mg`) reaching `target_trough_te_pct` at Day-N trough.
+    pub cmed_qd_mg: f64,
+    /// Minimal Efficacious Covalent Dose (`cMED BID`, `mg` per dose) reaching `target_trough_te_pct` at Day-N trough.
+    pub cmed_bid_mg: f64,
+    pub tier: CovalentPkpdTier,
+    /// Sampled simulation timeline (`hours`, `0 ..= days*24 + 48` including 48h washout).
+    pub time_h: Vec<f32>,
+    /// Coupled unbound-plasma-driven target engagement `%` (`0..=100`) along `time_h`.
+    pub te_pct_curve: Vec<f32>,
+}
+
+/// Compact per-compound dataset row for batch covalent PK/PD & turnover auditing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CovalentPkpdDatasetRow {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub has_warhead: bool,
+    pub warhead_name: String,
+    pub reversibility: WarheadReversibility,
+    pub dose_mg: f64,
+    pub target_half_life_h: f64,
+    pub f_oral_pct: f64,
+    pub cmax_u_nm: f64,
+    pub kinact_over_ki: f64,
+    pub tci_selectivity_index: f64,
+    pub ss_peak_te_pct: f64,
+    pub ss_trough_te_pct: f64,
+    pub washout_t50_h: f64,
+    pub daily_gsh_adduct_pct: f64,
+    pub cmed_qd_mg: f64,
+    pub cmed_bid_mg: f64,
+    pub tier: CovalentPkpdTier,
+}
+
+fn interpolate_single_dose_cu_nm(
+    time_hr: &[f32],
+    cu_nm: &[f32],
+    k_el_per_h: f64,
+    t_since_dose_h: f64,
+) -> f64 {
+    if t_since_dose_h < 0.0 || time_hr.is_empty() || cu_nm.is_empty() {
+        return 0.0;
+    }
+    let last_idx = time_hr.len().min(cu_nm.len()) - 1;
+    let t_end = time_hr[last_idx] as f64;
+    if t_since_dose_h >= t_end {
+        let c_end = (cu_nm[last_idx] as f64).max(0.0);
+        return c_end * (-k_el_per_h * (t_since_dose_h - t_end)).exp();
+    }
+    if t_end <= 1e-9 || last_idx == 0 {
+        return (cu_nm[0] as f64).max(0.0);
+    }
+    let frac = (t_since_dose_h / t_end) * (last_idx as f64);
+    let i0 = (frac.floor() as usize).min(last_idx - 1);
+    let alpha = (frac - i0 as f64).clamp(0.0, 1.0);
+    let c0 = (cu_nm[i0] as f64).max(0.0);
+    let c1 = (cu_nm[i0 + 1] as f64).max(0.0);
+    c0 + alpha * (c1 - c0)
+}
+
+fn superposed_cu_nm(
+    time_hr: &[f32],
+    cu_nm: &[f32],
+    k_el_per_h: f64,
+    t_h: f64,
+    dosing_interval_h: f64,
+    n_doses: usize,
+    dose_scale: f64,
+) -> f64 {
+    let mut sum = 0.0;
+    let max_lookback = (7.0 / k_el_per_h.max(0.02)).max(48.0);
+    for d in 0..n_doses {
+        let dt = t_h - (d as f64) * dosing_interval_h;
+        if dt < 0.0 {
+            break;
+        }
+        if dt <= max_lookback {
+            sum += interpolate_single_dose_cu_nm(time_hr, cu_nm, k_el_per_h, dt);
+        }
+    }
+    (sum * dose_scale).max(0.0)
+}
+
+struct CovalentOdeOutcome {
+    day1_peak_te_pct: f64,
+    day1_trough_te_pct: f64,
+    ss_peak_te_pct: f64,
+    ss_trough_te_pct: f64,
+    ss_mean_te_pct: f64,
+    washout_t50_recovery_h: f64,
+    time_h: Vec<f32>,
+    te_pct_curve: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn integrate_covalent_turnover_ode(
+    time_hr: &[f32],
+    cu_nm: &[f32],
+    k_el_per_h: f64,
+    days: usize,
+    dosing_interval_h: f64,
+    dose_scale: f64,
+    has_warhead: bool,
+    reversibility: WarheadReversibility,
+    ki_nm: f64,
+    k_inact_per_min: f64,
+    residence_time_h: f64,
+    k_deg_per_h: f64,
+    record_curve: bool,
+) -> CovalentOdeOutcome {
+    let dosing_end_h = (days as f64) * 24.0;
+    let n_doses = ((dosing_end_h / dosing_interval_h).floor() as usize).max(1);
+    let plot_end_h = dosing_end_h + 48.0;
+    let washout_h = if record_curve { 120.0 } else { 0.0 };
+    let total_h = dosing_end_h + washout_h;
+    let dt = 0.2_f64;
+    let steps = ((total_h / dt).round() as usize).max(1);
+    let ki_safe = ki_nm.max(0.01);
+    let k_inact_h = k_inact_per_min.max(0.0) * 60.0;
+    let k_off_h = match reversibility {
+        WarheadReversibility::ReversibleCovalent => 1.0 / residence_time_h.max(0.25),
+        _ => 0.0,
+    };
+    let is_covalent = has_warhead && reversibility != WarheadReversibility::NonCovalentControl;
+
+    let mut free_e = 1.0_f64;
+    let mut day1_peak = 0.0_f64;
+    let mut day1_trough = 0.0_f64;
+    let mut ss_peak = 0.0_f64;
+    let mut ss_trough = 100.0_f64;
+    let mut ss_sum = 0.0_f64;
+    let mut ss_count = 0usize;
+
+    let last_day_start = ((days.saturating_sub(1)) as f64) * 24.0;
+    let mut time_h = Vec::new();
+    let mut te_pct_curve = Vec::new();
+    if record_curve {
+        time_h.reserve(((plot_end_h / dt) as usize) / 5 + 4);
+        te_pct_curve.reserve(((plot_end_h / dt) as usize) / 5 + 4);
+    }
+
+    let k_rec = if is_covalent {
+        (k_deg_per_h + k_off_h).max(1e-4)
+    } else {
+        k_el_per_h.max(0.02)
+    };
+    let mut washout_half_h = (2.0_f64.ln() / k_rec).clamp(0.1, 240.0);
+    let mut found_washout_half = false;
+    let mut te_at_dosing_end = 0.0_f64;
+    let mut last_te_pct = 0.0_f64;
+
+    let rhs_free = |e: f64, cu: f64| -> f64 {
+        let f_pre = cu / (ki_safe + cu);
+        k_deg_per_h * (1.0 - e) + k_off_h * (1.0 - e) - (k_inact_h * f_pre) * e
+    };
+
+    for step in 0..=steps {
+        let t = (step as f64) * dt;
+        let cu = superposed_cu_nm(
+            time_hr,
+            cu_nm,
+            k_el_per_h,
+            t,
+            dosing_interval_h,
+            n_doses,
+            dose_scale,
+        );
+        let f_pre = cu / (ki_safe + cu);
+        let te_frac = if is_covalent {
+            ((1.0 - free_e) + free_e * f_pre).clamp(0.0, 1.0)
+        } else {
+            f_pre.clamp(0.0, 1.0)
+        };
+        let te_pct = te_frac * 100.0;
+        last_te_pct = te_pct;
+
+        if t <= 24.0 + 1e-6 {
+            if te_pct > day1_peak {
+                day1_peak = te_pct;
+            }
+            if (t - 24.0).abs() <= dt * 0.55 {
+                day1_trough = te_pct;
+            }
+        }
+        if t >= last_day_start - 1e-6 && t <= dosing_end_h + 1e-6 {
+            if te_pct > ss_peak {
+                ss_peak = te_pct;
+            }
+            if te_pct < ss_trough {
+                ss_trough = te_pct;
+            }
+            ss_sum += te_pct;
+            ss_count += 1;
+        }
+        if (t - dosing_end_h).abs() <= dt * 0.55 {
+            te_at_dosing_end = te_pct;
+            ss_trough = te_pct;
+        }
+        if record_curve && t > dosing_end_h && !found_washout_half && te_at_dosing_end > 1.0 {
+            if te_pct <= 0.5 * te_at_dosing_end {
+                washout_half_h = (t - dosing_end_h).max(0.1);
+                found_washout_half = true;
+            }
+        }
+        if record_curve && t <= plot_end_h + 1e-6 && (step % 5 == 0 || (plot_end_h - t).abs() <= dt * 0.55) {
+            time_h.push(t as f32);
+            te_pct_curve.push(te_pct as f32);
+        }
+
+        if step < steps && is_covalent {
+            let cu_mid = superposed_cu_nm(
+                time_hr,
+                cu_nm,
+                k_el_per_h,
+                t + 0.5 * dt,
+                dosing_interval_h,
+                n_doses,
+                dose_scale,
+            );
+            let cu_end = superposed_cu_nm(
+                time_hr,
+                cu_nm,
+                k_el_per_h,
+                t + dt,
+                dosing_interval_h,
+                n_doses,
+                dose_scale,
+            );
+            let k1 = rhs_free(free_e, cu);
+            let k2 = rhs_free((free_e + 0.5 * dt * k1).clamp(0.0, 1.0), cu_mid);
+            let k3 = rhs_free((free_e + 0.5 * dt * k2).clamp(0.0, 1.0), cu_mid);
+            let k4 = rhs_free((free_e + dt * k3).clamp(0.0, 1.0), cu_end);
+            free_e = (free_e + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(0.0, 1.0);
+        }
+    }
+
+    if record_curve && !found_washout_half && te_at_dosing_end > 1.0 && last_te_pct > 0.5 * te_at_dosing_end {
+        let extra_h = (last_te_pct / (0.5 * te_at_dosing_end)).ln() / k_rec;
+        washout_half_h = washout_h + extra_h.max(0.0);
+    }
+
+    let ss_mean = if ss_count > 0 {
+        ss_sum / (ss_count as f64)
+    } else {
+        ss_trough
+    };
+
+    CovalentOdeOutcome {
+        day1_peak_te_pct: day1_peak.clamp(0.0, 100.0),
+        day1_trough_te_pct: day1_trough.clamp(0.0, 100.0),
+        ss_peak_te_pct: ss_peak.clamp(0.0, 100.0),
+        ss_trough_te_pct: ss_trough.clamp(0.0, 100.0),
+        ss_mean_te_pct: ss_mean.clamp(0.0, 100.0),
+        washout_t50_recovery_h: washout_half_h.clamp(0.1, 240.0),
+        time_h,
+        te_pct_curve,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_cmed_dose_mg(
+    time_hr: &[f32],
+    cu_nm: &[f32],
+    ref_dose_mg: f64,
+    k_el_per_h: f64,
+    days: usize,
+    dosing_interval_h: f64,
+    has_warhead: bool,
+    reversibility: WarheadReversibility,
+    ki_nm: f64,
+    k_inact_per_min: f64,
+    residence_time_h: f64,
+    k_deg_per_h: f64,
+    target_trough_te_pct: f64,
+    max_dose_mg: f64,
+) -> f64 {
+    let ref_safe = ref_dose_mg.max(0.5);
+    let eval_trough = |dose_mg: f64| -> f64 {
+        let out = integrate_covalent_turnover_ode(
+            time_hr,
+            cu_nm,
+            k_el_per_h,
+            days,
+            dosing_interval_h,
+            dose_mg / ref_safe,
+            has_warhead,
+            reversibility,
+            ki_nm,
+            k_inact_per_min,
+            residence_time_h,
+            k_deg_per_h,
+            false,
+        );
+        out.ss_trough_te_pct
+    };
+
+    if eval_trough(0.5) >= target_trough_te_pct {
+        return 0.5;
+    }
+    if eval_trough(max_dose_mg) < target_trough_te_pct {
+        return max_dose_mg;
+    }
+    let mut lo = 0.5_f64;
+    let mut hi = max_dose_mg;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if eval_trough(mid) >= target_trough_te_pct {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Simulates coupled human Oral-PBPK unbound plasma exposure (`simulate_oral_pbpk`) with
+/// Singh / Krippendorff / Strelow protein-resynthesis turnover covalent target engagement (`TE`)
+/// over repeat dosing (`days`) plus a 48-hour post-dose washout recovery window.
+pub fn simulate_covalent_pkpd_engagement(
+    mol: &Molecule,
+    cfg: &CovalentPkpdConfig,
+) -> CovalentPkpdReport {
+    let dose_mg = cfg.dose_mg.clamp(0.5, 2_000.0);
+    let t_half_deg = cfg.target_half_life_h.clamp(1.0, 168.0);
+    let target_te = cfg.target_trough_te_pct.clamp(20.0, 98.0);
+    let days = cfg.days.clamp(1, 10);
+    let tau_h = cfg.dosing_interval_h.clamp(6.0, 48.0);
+    let k_deg_per_h = 2.0_f64.ln() / t_half_deg;
+
+    let pbpk_cfg = PbpkDosingConfig {
+        dose_mg,
+        regimen: DosingRegimen::SingleDose24h,
+        prandial: cfg.prandial,
+        inhibit_bbb_efflux: false,
+        cyp3a4_km_um: None,
+        virtual_pop_n: 0,
+    };
+    let pk = simulate_oral_pbpk(mol, pbpk_cfg);
+    let k_el_per_h = (2.0_f64.ln() / pk.terminal_t_half_hr.clamp(0.5, 96.0)).clamp(0.007, 1.5);
+
+    let detected = detect_covalent_warheads(mol);
+    let (
+        has_warhead,
+        warhead_name,
+        reversibility,
+        window,
+        ki_nm,
+        k_inact_per_min,
+        kinact_over_ki,
+        k_gsh_per_h,
+        residence_time_h,
+    ) = if let Some(dw) = detected.first() {
+        (
+            true,
+            dw.warhead_name.to_string(),
+            dw.reversibility,
+            dw.window,
+            dw.ki_nm,
+            dw.k_inact_per_min,
+            dw.kinact_over_ki_m_inv_s_inv,
+            dw.k_gsh_per_h,
+            dw.residence_time_h,
+        )
+    } else {
+        let ki = (10.0f64.powf(9.0 - mol.pact.clamp(4.3, 10.5))).clamp(0.05, 50_000.0);
+        (
+            false,
+            "None (Reversible)".to_string(),
+            WarheadReversibility::NonCovalentControl,
+            ReactivityWindow::NonCovalent,
+            ki,
+            0.0,
+            0.0,
+            0.0,
+            0.15,
+        )
+    };
+
+    // Physiological GSH assay = 5 mM (0.005 M): k_GSH,2nd (M^-1 s^-1) = k_GSH (h^-1) / (3600 * 0.005)
+    let k_gsh_2nd = if has_warhead && k_gsh_per_h > 0.0 {
+        k_gsh_per_h / (3600.0 * 0.005)
+    } else {
+        0.0
+    };
+    let tci_si = if has_warhead && k_gsh_2nd > 1e-9 {
+        kinact_over_ki / k_gsh_2nd
+    } else {
+        0.0
+    };
+
+    let outcome = integrate_covalent_turnover_ode(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        k_el_per_h,
+        days,
+        tau_h,
+        1.0,
+        has_warhead,
+        reversibility,
+        ki_nm,
+        k_inact_per_min,
+        residence_time_h,
+        k_deg_per_h,
+        true,
+    );
+
+    // Off-target 24h cumulative GSH/thiol modification index driven by unbound exposure & k_GSH
+    let daily_gsh_adduct_pct = if has_warhead && k_gsh_per_h > 0.0 {
+        let ref_conc_nm = 500.0_f64;
+        let eff_exposure_h = (pk.auc_unbound_plasma_nm_hr / ref_conc_nm).clamp(0.0, 240.0);
+        ((1.0 - (-k_gsh_per_h * eff_exposure_h).exp()) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let cmed_qd_mg = solve_cmed_dose_mg(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        dose_mg,
+        k_el_per_h,
+        days,
+        24.0,
+        has_warhead,
+        reversibility,
+        ki_nm,
+        k_inact_per_min,
+        residence_time_h,
+        k_deg_per_h,
+        target_te,
+        2_000.0,
+    );
+    let cmed_bid_mg = solve_cmed_dose_mg(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        dose_mg,
+        k_el_per_h,
+        days,
+        12.0,
+        has_warhead,
+        reversibility,
+        ki_nm,
+        k_inact_per_min,
+        residence_time_h,
+        k_deg_per_h,
+        target_te,
+        1_000.0,
+    );
+
+    let tier = if !has_warhead {
+        CovalentPkpdTier::NonCovalentReversible
+    } else if outcome.ss_trough_te_pct >= target_te && cmed_qd_mg <= 150.0 {
+        if tci_si >= 1_000.0 && daily_gsh_adduct_pct <= 15.0 {
+            CovalentPkpdTier::ClinicalTciCandidate
+        } else {
+            CovalentPkpdTier::PotentMonitorReactivity
+        }
+    } else {
+        CovalentPkpdTier::TurnoverOrExposureLimited
+    };
+
+    CovalentPkpdReport {
+        compound_id: mol.id.clone(),
+        compound_name: mol.name.clone(),
+        target_name: mol.target.clone(),
+        has_warhead,
+        primary_warhead_name: warhead_name,
+        reversibility,
+        window,
+        dose_mg,
+        target_half_life_h: t_half_deg,
+        k_deg_per_h,
+        dosing_interval_h: tau_h,
+        days,
+        f_oral_pct: pk.f_oral_pct,
+        cmax_u_plasma_nm: pk.cmax_unbound_plasma_nm,
+        auc_u_24h_nm_hr: pk.auc_unbound_plasma_nm_hr,
+        pk_t_half_h: pk.terminal_t_half_hr,
+        ki_nm,
+        k_inact_per_min,
+        kinact_over_ki_m_inv_s_inv: kinact_over_ki,
+        k_gsh_second_order_m_inv_s_inv: k_gsh_2nd,
+        tci_selectivity_index: tci_si,
+        day1_peak_te_pct: outcome.day1_peak_te_pct,
+        day1_trough_te_pct: outcome.day1_trough_te_pct,
+        ss_peak_te_pct: outcome.ss_peak_te_pct,
+        ss_trough_te_pct: outcome.ss_trough_te_pct,
+        ss_mean_te_pct: outcome.ss_mean_te_pct,
+        washout_t50_recovery_h: outcome.washout_t50_recovery_h,
+        daily_gsh_adduct_pct,
+        cmed_qd_mg,
+        cmed_bid_mg,
+        tier,
+        time_h: outcome.time_h,
+        te_pct_curve: outcome.te_pct_curve,
+    }
+}
+
+/// Evaluates coupled Oral-PBPK covalent target engagement & protein-turnover PK/PD across an entire dataset in parallel.
+pub fn summarize_dataset_covalent_pkpd(
+    mols: &[Molecule],
+    cfg: &CovalentPkpdConfig,
+) -> Vec<CovalentPkpdDatasetRow> {
+    mols.par_iter()
+        .map(|m| {
+            let r = simulate_covalent_pkpd_engagement(m, cfg);
+            CovalentPkpdDatasetRow {
+                id: r.compound_id,
+                name: r.compound_name,
+                target: r.target_name,
+                has_warhead: r.has_warhead,
+                warhead_name: r.primary_warhead_name,
+                reversibility: r.reversibility,
+                dose_mg: r.dose_mg,
+                target_half_life_h: r.target_half_life_h,
+                f_oral_pct: r.f_oral_pct,
+                cmax_u_nm: r.cmax_u_plasma_nm,
+                kinact_over_ki: r.kinact_over_ki_m_inv_s_inv,
+                tci_selectivity_index: r.tci_selectivity_index,
+                ss_peak_te_pct: r.ss_peak_te_pct,
+                ss_trough_te_pct: r.ss_trough_te_pct,
+                washout_t50_h: r.washout_t50_recovery_h,
+                daily_gsh_adduct_pct: r.daily_gsh_adduct_pct,
+                cmed_qd_mg: r.cmed_qd_mg,
+                cmed_bid_mg: r.cmed_bid_mg,
+                tier: r.tier,
+            }
+        })
+        .collect()
+}
+
+/// Exports dataset-wide coupled covalent PK/PD & protein-turnover audit rows to CSV.
+pub fn export_covalent_pkpd_csv(rows: &[CovalentPkpdDatasetRow]) -> String {
+    let mut out = String::from(
+        "id,name,target,has_warhead,warhead_name,reversibility,dose_mg,target_half_life_h,f_oral_pct,cmax_u_nm,kinact_over_ki_m_inv_s_inv,tci_selectivity_index,ss_peak_te_pct,ss_trough_te_pct,washout_t50_h,daily_gsh_adduct_pct,cmed_qd_mg,cmed_bid_mg,tier\n",
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "\"{}\",\"{}\",\"{}\",{},\"{}\",\"{}\",{:.1},{:.1},{:.1},{:.2},{:.1},{:.1},{:.1},{:.1},{:.2},{:.2},{:.1},{:.1},\"{}\"\n",
+            r.id,
+            r.name,
+            r.target,
+            r.has_warhead,
+            r.warhead_name,
+            r.reversibility.short_label(),
+            r.dose_mg,
+            r.target_half_life_h,
+            r.f_oral_pct,
+            r.cmax_u_nm,
+            r.kinact_over_ki,
+            r.tci_selectivity_index,
+            r.ss_peak_te_pct,
+            r.ss_trough_te_pct,
+            r.washout_t50_h,
+            r.daily_gsh_adduct_pct,
+            r.cmed_qd_mg,
+            r.cmed_bid_mg,
+            r.tier.short_label()
+        ));
+    }
+    out
+}
+
+/// Exports dataset-wide coupled covalent PK/PD & protein-turnover audit rows to pretty JSON.
+pub fn export_covalent_pkpd_json(rows: &[CovalentPkpdDatasetRow]) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(rows)
 }
