@@ -39,6 +39,7 @@ use crate::alerts::scan_structural_alerts;
 use crate::layout2d::compute_2d_coords;
 use crate::mol::{Atom, Bond, BondOrder, Element, Hybridization, Molecule};
 use crate::mol_io::parse_smiles;
+use crate::pbpk_oral::{simulate_oral_pbpk, DosingRegimen, PbpkDosingConfig, PrandialState};
 use crate::physchem::{evaluate_physchem, PhyschemProfile};
 use crate::pka_protomer::evaluate_physiological_pka_74;
 use crate::sketcher::molecule_to_smiles;
@@ -1137,4 +1138,1011 @@ pub fn export_protac_candidates_csv(cands: &[ProtacCandidate]) -> String {
         ));
     }
     out
+}
+
+/// Curated target-protein turnover & ubiquitin-proteasome kinetics presets for PROTAC PK/PD modeling
+/// (Bartlett & Gilbert 2021; Riching et al. 2018; Mares et al. 2020).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProtacTargetTurnoverPreset {
+    Brd4,
+    AndrogenReceptor,
+    Btk,
+    ErAlpha,
+    Irak4,
+}
+
+impl ProtacTargetTurnoverPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Brd4,
+        Self::AndrogenReceptor,
+        Self::Btk,
+        Self::ErAlpha,
+        Self::Irak4,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brd4 => "BRD4 (6h)",
+            Self::AndrogenReceptor => "AR (12h)",
+            Self::Btk => "BTK (24h)",
+            Self::ErAlpha => "ER-a (4h)",
+            Self::Irak4 => "IRAK4 (18h)",
+        }
+    }
+
+    pub fn half_life_h(self) -> f64 {
+        match self {
+            Self::Brd4 => 6.0,
+            Self::AndrogenReceptor => 12.0,
+            Self::Btk => 24.0,
+            Self::ErAlpha => 4.0,
+            Self::Irak4 => 18.0,
+        }
+    }
+
+    pub fn k_cat_per_h(self) -> f64 {
+        match self {
+            Self::Brd4 => 2.4,
+            Self::AndrogenReceptor => 1.8,
+            Self::Btk => 1.5,
+            Self::ErAlpha => 2.8,
+            Self::Irak4 => 1.6,
+        }
+    }
+}
+
+/// Translational oral PROTAC PK/PD classification combining `dMED`, `Dmax`, and Hook-Effect margin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProtacPkpdTier {
+    OralClinicalDegrader,
+    BidOralCandidate,
+    HookWindowLimited,
+    ExposureOrPotencyLimited,
+}
+
+impl ProtacPkpdTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OralClinicalDegrader => "Oral Clinical Degrader (QD <= 300 mg)",
+            Self::BidOralCandidate => "BID Oral Degrader Candidate",
+            Self::HookWindowLimited => "Hook-Effect Window-Limited",
+            Self::ExposureOrPotencyLimited => "Exposure / Permeability-Limited",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::OralClinicalDegrader => "Oral QD",
+            Self::BidOralCandidate => "Oral BID",
+            Self::HookWindowLimited => "Hook-Limited",
+            Self::ExposureOrPotencyLimited => "Exp-Limited",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::OralClinicalDegrader => [52, 211, 153],     // Emerald
+            Self::BidOralCandidate => [56, 189, 248],         // Sky Blue
+            Self::HookWindowLimited => [251, 191, 36],        // Amber
+            Self::ExposureOrPotencyLimited => [248, 113, 113], // Coral
+        }
+    }
+}
+
+/// Configuration for coupled Oral-PBPK + catalytic ubiquitin-proteasome target degradation PK/PD.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProtacPkpdConfig {
+    /// Nominal oral dose (`mg`) for the 5-day + 48 h washout time-course simulation.
+    pub dose_mg: f64,
+    /// Dosing interval (`24.0 h` = QD, `12.0 h` = BID).
+    pub dosing_interval_h: f64,
+    /// Number of repeat dosing days (default `5`).
+    pub days: usize,
+    /// Post-dose washout observation horizon (`h`, default `48.0`).
+    pub washout_hours: f64,
+    /// Endogenous target protein half-life `t_1/2,deg` (`h`, default `12.0`).
+    pub target_half_life_h: f64,
+    /// Catalytic ubiquitination/proteasomal degradation turnover rate `k_cat` (`h^-1`, default `1.8`).
+    pub k_cat_per_h: f64,
+    /// Basal intracellular POI concentration `[POI]_0` (`nM`, default `35.0`).
+    pub poi_total_nm: f64,
+    /// Intracellular E3 ligase concentration `[E3]_tot` (`nM`, default `90.0`).
+    pub e3_total_nm: f64,
+    /// Target Day-5 steady-state trough degradation threshold (`%`, default `80.0`).
+    pub target_trough_deg_pct: f64,
+    /// Gastrointestinal prandial state passed to `simulate_oral_pbpk`.
+    pub prandial: PrandialState,
+}
+
+impl Default for ProtacPkpdConfig {
+    fn default() -> Self {
+        Self {
+            dose_mg: 100.0,
+            dosing_interval_h: 24.0,
+            days: 5,
+            washout_hours: 48.0,
+            target_half_life_h: 12.0,
+            k_cat_per_h: 1.8,
+            poi_total_nm: 35.0,
+            e3_total_nm: 90.0,
+            target_trough_deg_pct: 80.0,
+            prandial: PrandialState::Fasted,
+        }
+    }
+}
+
+/// Full coupled Oral-PBPK & catalytic target degradation PK/PD report for a PROTAC chimera.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProtacPkpdReport {
+    pub candidate_id: String,
+    pub e3_recruiter: String,
+    pub linker_code: String,
+    pub dose_mg: f64,
+    pub dosing_interval_h: f64,
+    pub days: usize,
+    pub target_half_life_h: f64,
+    pub k_cat_per_h: f64,
+    /// Oral bioavailability `F_oral` (`%`) from `simulate_oral_pbpk`.
+    pub f_oral_pct: f64,
+    /// Single-dose unbound plasma `Cmax,u` (`nM`).
+    pub cmax_u_plasma_nm: f64,
+    /// Chameleonic intracellular membrane partition factor `Kp,cell` derived from `ePSA` & `AB-MPS`.
+    pub kp_cell_factor: f64,
+    /// Peak intracellular free PROTAC concentration at steady state (`nM`).
+    pub ss_cmax_cell_nm: f64,
+    /// 24 h cellular kinetic `DC50` (`nM`, ascending concentration reaching 50% target degradation).
+    pub cellular_dc50_nm: f64,
+    /// 24 h cellular kinetic peak degradation `Dmax` (`%`).
+    pub cellular_dmax_pct: f64,
+    /// Intracellular concentration yielding `Dmax` (`nM`).
+    pub cellular_c_dmax_nm: f64,
+    /// Descending Hook-Effect concentration where 24 h degradation drops to `50%` of `Dmax` (`nM`).
+    pub cellular_hook_d50_nm: f64,
+    /// Cellular Hook dosing-window ratio `cellular_hook_d50_nm / cellular_dc50_nm`.
+    pub cellular_hook_window_ratio: f64,
+    /// Steady-state Day-N peak target degradation (`%`).
+    pub ss_peak_deg_pct: f64,
+    /// Steady-state Day-N trough target degradation (`%`).
+    pub ss_trough_deg_pct: f64,
+    /// Steady-state Day-N time-averaged target degradation (`%`).
+    pub ss_avg_deg_pct: f64,
+    /// Hours per 24 h on Day-N spent at or above `target_trough_deg_pct`.
+    pub time_above_target_h_per_day: f64,
+    /// Post-last-dose washout time (`h`) for target degradation to decay to 50% of terminal Day-N degradation.
+    pub washout_t50_recovery_h: f64,
+    /// Steady-state degradation loss (`%`) caused by in-vivo Hook-Effect overshoot above `cellular_c_dmax_nm`.
+    pub in_vivo_hook_penalty_pct: f64,
+    /// Hook-aware Minimal Efficacious Degrader Dose (`dMED`, `mg` QD) achieving `target_trough_deg_pct`.
+    pub dmed_qd_mg: f64,
+    /// Hook-aware Minimal Efficacious Degrader Dose (`dMED`, `mg` BID) achieving `target_trough_deg_pct`.
+    pub dmed_bid_mg: f64,
+    /// Whether the target trough degradation is reachable within `[0.5 ..= 2000 mg]` QD or `[0.5 ..= 1000 mg]` BID.
+    pub qd_target_reachable: bool,
+    pub bid_target_reachable: bool,
+    pub tier: ProtacPkpdTier,
+    /// Time grid (`h`) across repeat dosing + 48 h washout.
+    pub time_h: Vec<f32>,
+    /// Target degradation (`%`, `0..100`) along `time_h`.
+    pub deg_pct_curve: Vec<f32>,
+    /// Free intracellular PROTAC concentration (`nM`) along `time_h`.
+    pub c_cell_nm_curve: Vec<f32>,
+    /// 33-point 24 h cellular kinetic dose-response grid (`0.01..100,000 nM`) and degradation `%`.
+    pub cellular_dose_grid_nm: Vec<f32>,
+    pub cellular_deg_pct_curve: Vec<f32>,
+}
+
+/// Compact per-candidate PROTAC PK/PD summary row for series CSV/JSON export.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProtacPkpdSummaryRow {
+    pub rank: usize,
+    pub candidate_id: String,
+    pub e3_recruiter: String,
+    pub linker_code: String,
+    pub mw: f64,
+    pub epsa_folded_a2: f64,
+    pub abbv_mps: f64,
+    pub cooperativity_alpha: f64,
+    pub f_oral_pct: f64,
+    pub kp_cell_factor: f64,
+    pub cmax_u_plasma_nm: f64,
+    pub cellular_dc50_nm: f64,
+    pub cellular_dmax_pct: f64,
+    pub cellular_hook_window_ratio: f64,
+    pub ss_peak_deg_pct: f64,
+    pub ss_trough_deg_pct: f64,
+    pub ss_avg_deg_pct: f64,
+    pub washout_t50_recovery_h: f64,
+    pub in_vivo_hook_penalty_pct: f64,
+    pub dmed_qd_mg: f64,
+    pub dmed_bid_mg: f64,
+    pub qd_target_reachable: bool,
+    pub tier: ProtacPkpdTier,
+}
+
+/// Exact instantaneous three-body Douglass (2013) ternary complex concentration `[POI-PROTAC-E3]` (`nM`)
+/// given dynamic intact `[POI]` (`nM`), `[E3]_tot` (`nM`), and free intracellular `[PROTAC]` (`nM`).
+pub fn solve_ternary_complex_nm(
+    poi_kd_nm: f64,
+    e3_kd_nm: f64,
+    cooperativity_alpha: f64,
+    poi_total_nm: f64,
+    e3_total_nm: f64,
+    protac_nm: f64,
+) -> f64 {
+    if protac_nm <= 1e-9 || poi_total_nm <= 1e-9 || e3_total_nm <= 1e-9 {
+        return 0.0;
+    }
+    let kp = poi_kd_nm.max(0.02);
+    let ke = e3_kd_nm.max(1.0);
+    let alpha = cooperativity_alpha.clamp(0.05, 50.0);
+    let pt = poi_total_nm.max(1e-6);
+    let et = e3_total_nm.max(1e-6);
+    let bt = protac_nm;
+
+    let mut p_free = pt * 0.5;
+    let mut e_free = et * 0.5;
+    let mut b_free = bt * 0.5;
+
+    for _ in 0..35 {
+        let b_next = bt
+            / (1.0
+                + p_free / kp
+                + e_free / ke
+                + alpha * p_free * e_free / (kp * ke));
+        let p_next = pt / (1.0 + (b_next / kp) * (1.0 + alpha * e_free / ke));
+        let e_next = et / (1.0 + (b_next / ke) * (1.0 + alpha * p_next / kp));
+
+        let err = (b_next - b_free).abs() + (p_next - p_free).abs() + (e_next - e_free).abs();
+        b_free = 0.35 * b_free + 0.65 * b_next;
+        p_free = 0.35 * p_free + 0.65 * p_next;
+        e_free = 0.35 * e_free + 0.65 * e_next;
+        if err < 1e-7 {
+            break;
+        }
+    }
+
+    (alpha * p_free * b_free * e_free / (kp * ke)).clamp(0.0, pt.min(et))
+}
+
+fn eval_single_dose_cu_nm(
+    time_hr: &[f32],
+    c_u_nm: &[f32],
+    k_el_per_h: f64,
+    t_since_dose: f64,
+) -> f64 {
+    if t_since_dose < 0.0 || time_hr.is_empty() || c_u_nm.is_empty() {
+        return 0.0;
+    }
+    let n = time_hr.len().min(c_u_nm.len());
+    let t_last = time_hr[n - 1] as f64;
+    let c_last = (c_u_nm[n - 1] as f64).max(0.0);
+    if t_since_dose >= t_last {
+        return (c_last * (-k_el_per_h * (t_since_dose - t_last)).exp()).max(0.0);
+    }
+    for i in 1..n {
+        let t0 = time_hr[i - 1] as f64;
+        let t1 = time_hr[i] as f64;
+        if t_since_dose <= t1 {
+            let frac = ((t_since_dose - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+            let c0 = (c_u_nm[i - 1] as f64).max(0.0);
+            let c1 = (c_u_nm[i] as f64).max(0.0);
+            return (c0 + frac * (c1 - c0)).max(0.0);
+        }
+    }
+    c_last
+}
+
+fn eval_repeat_dose_cell_nm(
+    time_hr: &[f32],
+    c_u_nm: &[f32],
+    k_el_per_h: f64,
+    dose_scale: f64,
+    kp_cell: f64,
+    days: usize,
+    tau_h: f64,
+    t_h: f64,
+    hook_cap_nm: Option<f64>,
+) -> f64 {
+    let total_dosing_h = (days as f64) * 24.0;
+    let n_doses = ((total_dosing_h / tau_h).floor() as usize).max(1);
+    let mut sum_cu = 0.0_f64;
+    for d in 0..n_doses {
+        let t_dose = (d as f64) * tau_h;
+        if t_h < t_dose {
+            break;
+        }
+        let dt = t_h - t_dose;
+        // Skip negligible doses older than 8 half-lives
+        if dt > 24.0 && k_el_per_h * (dt - 24.0) > 12.0 {
+            continue;
+        }
+        sum_cu += eval_single_dose_cu_nm(time_hr, c_u_nm, k_el_per_h, dt);
+    }
+    let c_cell = (sum_cu * dose_scale * kp_cell).max(0.0);
+    if let Some(cap) = hook_cap_nm {
+        c_cell.min(cap)
+    } else {
+        c_cell
+    }
+}
+
+struct ProtacOdeOutcome {
+    ss_peak_deg_pct: f64,
+    ss_trough_deg_pct: f64,
+    ss_avg_deg_pct: f64,
+    ss_cmax_cell_nm: f64,
+    time_above_target_h: f64,
+    washout_t50_h: f64,
+    time_h: Vec<f32>,
+    deg_pct_curve: Vec<f32>,
+    c_cell_nm_curve: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn integrate_protac_degradation_ode(
+    pk_time_hr: &[f32],
+    pk_cu_nm: &[f32],
+    k_el_per_h: f64,
+    dose_scale: f64,
+    kp_cell: f64,
+    days: usize,
+    tau_h: f64,
+    washout_h: f64,
+    poi_kd_nm: f64,
+    e3_kd_nm: f64,
+    alpha: f64,
+    poi_0_nm: f64,
+    e3_tot_nm: f64,
+    k_deg_per_h: f64,
+    k_cat_per_h: f64,
+    target_deg_pct: f64,
+    hook_cap_nm: Option<f64>,
+    record_curves: bool,
+) -> ProtacOdeOutcome {
+    let dt = 0.25_f64;
+    let dosing_end_h = (days as f64) * 24.0;
+    let total_h = dosing_end_h + washout_h.max(0.0);
+    let steps = (total_h / dt).round() as usize;
+    let ss_start_h = ((days.saturating_sub(1)) as f64) * 24.0;
+    let k_syn = k_deg_per_h * poi_0_nm;
+
+    let mut p_nm = poi_0_nm;
+    let mut ss_peak = 0.0_f64;
+    let mut ss_trough = 100.0_f64;
+    let mut ss_sum = 0.0_f64;
+    let mut ss_cnt = 0_usize;
+    let mut ss_cmax = 0.0_f64;
+    let mut above_tgt_steps = 0_usize;
+    let mut deg_at_last_dose = 0.0_f64;
+    let mut washout_t50_h = washout_h;
+    let mut found_washout_t50 = false;
+
+    let stride = if record_curves { 4 } else { usize::MAX }; // 1.0 h curve output
+    let mut time_h = if record_curves {
+        Vec::with_capacity(steps / 4 + 2)
+    } else {
+        Vec::new()
+    };
+    let mut deg_pct_curve = if record_curves {
+        Vec::with_capacity(steps / 4 + 2)
+    } else {
+        Vec::new()
+    };
+    let mut c_cell_nm_curve = if record_curves {
+        Vec::with_capacity(steps / 4 + 2)
+    } else {
+        Vec::new()
+    };
+
+    let deriv = |p_val: f64, c_cell: f64| -> f64 {
+        let p_clamped = p_val.clamp(0.0, poi_0_nm);
+        let pbe = solve_ternary_complex_nm(poi_kd_nm, e3_kd_nm, alpha, p_clamped, e3_tot_nm, c_cell);
+        k_syn - k_deg_per_h * p_clamped - k_cat_per_h * pbe
+    };
+
+    for step in 0..=steps {
+        let t = (step as f64) * dt;
+        let c_now = eval_repeat_dose_cell_nm(
+            pk_time_hr,
+            pk_cu_nm,
+            k_el_per_h,
+            dose_scale,
+            kp_cell,
+            days,
+            tau_h,
+            t,
+            hook_cap_nm,
+        );
+        let deg_pct = ((1.0 - p_nm / poi_0_nm.max(1e-6)) * 100.0).clamp(0.0, 100.0);
+
+        if record_curves && (step % stride == 0 || step == steps) {
+            time_h.push(t as f32);
+            deg_pct_curve.push(deg_pct as f32);
+            c_cell_nm_curve.push(c_now as f32);
+        }
+
+        if t >= ss_start_h - 1e-6 && t <= dosing_end_h + 1e-6 {
+            ss_peak = ss_peak.max(deg_pct);
+            ss_trough = ss_trough.min(deg_pct);
+            ss_sum += deg_pct;
+            ss_cnt += 1;
+            ss_cmax = ss_cmax.max(c_now);
+            if deg_pct >= target_deg_pct {
+                above_tgt_steps += 1;
+            }
+        }
+        if (t - dosing_end_h).abs() < dt * 0.51 {
+            deg_at_last_dose = deg_pct;
+        }
+        if t > dosing_end_h + 1e-6 && !found_washout_t50 {
+            if deg_at_last_dose < 1.0 {
+                washout_t50_h = 0.0;
+                found_washout_t50 = true;
+            } else if deg_pct <= 0.5 * deg_at_last_dose {
+                washout_t50_h = t - dosing_end_h;
+                found_washout_t50 = true;
+            }
+        }
+
+        if step < steps {
+            let c_mid = eval_repeat_dose_cell_nm(
+                pk_time_hr,
+                pk_cu_nm,
+                k_el_per_h,
+                dose_scale,
+                kp_cell,
+                days,
+                tau_h,
+                t + 0.5 * dt,
+                hook_cap_nm,
+            );
+            let c_end = eval_repeat_dose_cell_nm(
+                pk_time_hr,
+                pk_cu_nm,
+                k_el_per_h,
+                dose_scale,
+                kp_cell,
+                days,
+                tau_h,
+                t + dt,
+                hook_cap_nm,
+            );
+            let k1 = deriv(p_nm, c_now);
+            let k2 = deriv(p_nm + 0.5 * dt * k1, c_mid);
+            let k3 = deriv(p_nm + 0.5 * dt * k2, c_mid);
+            let k4 = deriv(p_nm + dt * k3, c_end);
+            p_nm = (p_nm + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(0.0, poi_0_nm);
+        }
+    }
+
+    let ss_avg = if ss_cnt > 0 {
+        ss_sum / (ss_cnt as f64)
+    } else {
+        0.0
+    };
+    let time_above_target_h = ((above_tgt_steps as f64) * dt).min(24.0);
+
+    ProtacOdeOutcome {
+        ss_peak_deg_pct: ss_peak,
+        ss_trough_deg_pct: if ss_cnt > 0 { ss_trough } else { 0.0 },
+        ss_avg_deg_pct: ss_avg,
+        ss_cmax_cell_nm: ss_cmax,
+        time_above_target_h,
+        washout_t50_h,
+        time_h,
+        deg_pct_curve,
+        c_cell_nm_curve,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_hook_aware_dmed_mg(
+    pk_time_hr: &[f32],
+    pk_cu_nm: &[f32],
+    ref_dose_mg: f64,
+    k_el_per_h: f64,
+    kp_cell: f64,
+    days: usize,
+    tau_h: f64,
+    poi_kd_nm: f64,
+    e3_kd_nm: f64,
+    alpha: f64,
+    poi_0_nm: f64,
+    e3_tot_nm: f64,
+    k_deg_per_h: f64,
+    k_cat_per_h: f64,
+    target_trough_deg_pct: f64,
+    max_dose_mg: f64,
+) -> (f64, bool) {
+    let min_dose_mg = 0.5_f64;
+    let eval_trough = |dose_mg: f64| -> f64 {
+        let scale = dose_mg / ref_dose_mg.max(0.1);
+        integrate_protac_degradation_ode(
+            pk_time_hr,
+            pk_cu_nm,
+            k_el_per_h,
+            scale,
+            kp_cell,
+            days,
+            tau_h,
+            0.0,
+            poi_kd_nm,
+            e3_kd_nm,
+            alpha,
+            poi_0_nm,
+            e3_tot_nm,
+            k_deg_per_h,
+            k_cat_per_h,
+            target_trough_deg_pct,
+            None,
+            false,
+        )
+        .ss_trough_deg_pct
+    };
+
+    // Log-grid scan handles non-monotonic Hook-Effect collapse at excessive doses
+    let n_grid = 24usize;
+    let mut prev_d = min_dose_mg;
+    let mut prev_deg = eval_trough(prev_d);
+    if prev_deg >= target_trough_deg_pct {
+        return (min_dose_mg, true);
+    }
+
+    let mut bracket: Option<(f64, f64)> = None;
+    for i in 1..=n_grid {
+        let frac = (i as f64) / (n_grid as f64);
+        let d = min_dose_mg * (max_dose_mg / min_dose_mg).powf(frac);
+        let deg = eval_trough(d);
+        if deg >= target_trough_deg_pct {
+            bracket = Some((prev_d, d));
+            break;
+        }
+        prev_d = d;
+        prev_deg = deg;
+    }
+
+    if let Some((mut lo, mut hi)) = bracket {
+        for _ in 0..14 {
+            let mid = 0.5 * (lo + hi);
+            if eval_trough(mid) >= target_trough_deg_pct {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return (hi, true);
+    }
+
+    let _ = prev_deg;
+    (max_dose_mg, false)
+}
+
+/// Simulates coupled human Oral-PBPK unbound plasma exposure (`simulate_oral_pbpk`) with
+/// chameleonic bRo5 intracellular partitioning and Bartlett-Gilbert / Douglass three-body
+/// catalytic ubiquitin-proteasome target degradation kinetics over repeat dosing + washout.
+pub fn simulate_protac_degradation_pkpd(
+    cand: &ProtacCandidate,
+    poi_kd_nm: f64,
+    cfg: &ProtacPkpdConfig,
+) -> ProtacPkpdReport {
+    let dose_mg = cfg.dose_mg.clamp(0.5, 2_000.0);
+    let tau_h = cfg.dosing_interval_h.clamp(6.0, 48.0);
+    let days = cfg.days.clamp(1, 10);
+    let washout_h = cfg.washout_hours.clamp(0.0, 120.0);
+    let t_half_deg = cfg.target_half_life_h.clamp(1.0, 168.0);
+    let k_deg_per_h = 2.0_f64.ln() / t_half_deg;
+    let k_cat_per_h = cfg.k_cat_per_h.clamp(0.1, 12.0);
+    let poi_0_nm = cfg.poi_total_nm.clamp(1.0, 1_000.0);
+    let e3_tot_nm = cfg.e3_total_nm.clamp(1.0, 1_000.0);
+    let target_deg = cfg.target_trough_deg_pct.clamp(25.0, 95.0);
+    let e3_kd_nm = cand.e3_kind.binary_kd_nm();
+    let alpha = cand.ternary.cooperativity_alpha;
+
+    // 1. 24 h cellular kinetic dose-response sweep (0.01 ..= 100,000 nM)
+    let mut cellular_dose_grid_nm = Vec::with_capacity(HOOK_CURVE_LEN);
+    let mut cellular_deg_pct_curve = Vec::with_capacity(HOOK_CURVE_LEN);
+    let mut dmax_pct = 0.0_f64;
+    let mut peak_idx = 0_usize;
+    let k_syn = k_deg_per_h * poi_0_nm;
+
+    for step in 0..HOOK_CURVE_LEN {
+        let log_c = -2.0 + (step as f64) * (7.0 / ((HOOK_CURVE_LEN - 1) as f64));
+        let c_cell = 10.0_f64.powf(log_c);
+        cellular_dose_grid_nm.push(c_cell as f32);
+
+        // 24 h RK4 integration at constant intracellular concentration (dt = 0.5 h)
+        let mut p_nm = poi_0_nm;
+        let dt_c = 0.5_f64;
+        for _ in 0..48 {
+            let f = |pv: f64| -> f64 {
+                let pc = pv.clamp(0.0, poi_0_nm);
+                let pbe = solve_ternary_complex_nm(poi_kd_nm, e3_kd_nm, alpha, pc, e3_tot_nm, c_cell);
+                k_syn - k_deg_per_h * pc - k_cat_per_h * pbe
+            };
+            let k1 = f(p_nm);
+            let k2 = f(p_nm + 0.5 * dt_c * k1);
+            let k3 = f(p_nm + 0.5 * dt_c * k2);
+            let k4 = f(p_nm + dt_c * k3);
+            p_nm = (p_nm + (dt_c / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(0.0, poi_0_nm);
+        }
+        let deg = ((1.0 - p_nm / poi_0_nm) * 100.0).clamp(0.0, 100.0);
+        if deg > dmax_pct {
+            dmax_pct = deg;
+            peak_idx = step;
+        }
+        cellular_deg_pct_curve.push(deg as f32);
+    }
+
+    let c_dmax_nm = cellular_dose_grid_nm[peak_idx] as f64;
+    let dc_target = if dmax_pct >= 50.0 {
+        50.0_f32
+    } else {
+        (0.5 * dmax_pct) as f32
+    };
+    let mut cellular_dc50_nm = c_dmax_nm;
+    for i in 1..=peak_idx {
+        let y0 = cellular_deg_pct_curve[i - 1];
+        let y1 = cellular_deg_pct_curve[i];
+        if y0 <= dc_target && y1 >= dc_target {
+            let t = ((dc_target - y0) / (y1 - y0).max(1e-6)).clamp(0.0, 1.0) as f64;
+            let l0 = (cellular_dose_grid_nm[i - 1] as f64).log10();
+            let l1 = (cellular_dose_grid_nm[i] as f64).log10();
+            cellular_dc50_nm = 10.0_f64.powf(l0 + t * (l1 - l0));
+            break;
+        }
+    }
+
+    let hook_half = (0.5 * dmax_pct) as f32;
+    let mut cellular_hook_d50_nm = *cellular_dose_grid_nm.last().unwrap_or(&100_000.0) as f64;
+    for i in (peak_idx + 1)..HOOK_CURVE_LEN {
+        let y0 = cellular_deg_pct_curve[i - 1];
+        let y1 = cellular_deg_pct_curve[i];
+        if y0 >= hook_half && y1 <= hook_half {
+            let t = ((y0 - hook_half) / (y0 - y1).max(1e-6)).clamp(0.0, 1.0) as f64;
+            let l0 = (cellular_dose_grid_nm[i - 1] as f64).log10();
+            let l1 = (cellular_dose_grid_nm[i] as f64).log10();
+            cellular_hook_d50_nm = 10.0_f64.powf(l0 + t * (l1 - l0));
+            break;
+        }
+    }
+    let cellular_hook_window_ratio = (cellular_hook_d50_nm / cellular_dc50_nm.max(0.01)).max(1.0);
+
+    // 2. Human Oral-PBPK unbound plasma exposure + bRo5 chameleonic intracellular partition
+    let pbpk_cfg = PbpkDosingConfig {
+        dose_mg,
+        regimen: DosingRegimen::SingleDose24h,
+        prandial: cfg.prandial,
+        inhibit_bbb_efflux: false,
+        cyp3a4_km_um: None,
+        virtual_pop_n: 0,
+    };
+    let pk = simulate_oral_pbpk(&cand.mol, pbpk_cfg);
+    let k_el_per_h = (2.0_f64.ln() / pk.terminal_t_half_hr.clamp(0.5, 96.0)).clamp(0.007, 1.5);
+
+    // Chameleonic ePSA & AB-MPS drive cellular uptake Kp,cell in [0.15 ..= 1.15]
+    let epsa_term = ((175.0 - cand.chameleon.epsa_folded_a2) / 90.0).clamp(0.0, 1.0);
+    let mps_term = ((24.0 - cand.chameleon.abbv_mps) / 14.0).clamp(0.0, 1.0);
+    let kp_cell_factor = (0.18 + 0.45 * epsa_term + 0.30 * mps_term + 0.22 * cand.chameleon.chameleonicity_index)
+        .clamp(0.15, 1.15);
+
+    // 3. 5-Day repeat-dose + 48h washout coupled ODE
+    let outcome = integrate_protac_degradation_ode(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        k_el_per_h,
+        1.0,
+        kp_cell_factor,
+        days,
+        tau_h,
+        washout_h,
+        poi_kd_nm,
+        e3_kd_nm,
+        alpha,
+        poi_0_nm,
+        e3_tot_nm,
+        k_deg_per_h,
+        k_cat_per_h,
+        target_deg,
+        None,
+        true,
+    );
+
+    // Counterfactual non-Hook comparison capping intracellular concentration at c_dmax_nm
+    let no_hook = integrate_protac_degradation_ode(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        k_el_per_h,
+        1.0,
+        kp_cell_factor,
+        days,
+        tau_h,
+        0.0,
+        poi_kd_nm,
+        e3_kd_nm,
+        alpha,
+        poi_0_nm,
+        e3_tot_nm,
+        k_deg_per_h,
+        k_cat_per_h,
+        target_deg,
+        Some(c_dmax_nm),
+        false,
+    );
+    let in_vivo_hook_penalty_pct = (no_hook.ss_avg_deg_pct - outcome.ss_avg_deg_pct).max(0.0);
+
+    // 4. Hook-aware Minimal Efficacious Degrader Dose (dMED QD & BID)
+    let (dmed_qd_mg, qd_target_reachable) = solve_hook_aware_dmed_mg(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        dose_mg,
+        k_el_per_h,
+        kp_cell_factor,
+        days,
+        24.0,
+        poi_kd_nm,
+        e3_kd_nm,
+        alpha,
+        poi_0_nm,
+        e3_tot_nm,
+        k_deg_per_h,
+        k_cat_per_h,
+        target_deg,
+        2_000.0,
+    );
+    let (dmed_bid_mg, bid_target_reachable) = solve_hook_aware_dmed_mg(
+        &pk.time_hr,
+        &pk.c_unbound_plasma_nm,
+        dose_mg,
+        k_el_per_h,
+        kp_cell_factor,
+        days,
+        12.0,
+        poi_kd_nm,
+        e3_kd_nm,
+        alpha,
+        poi_0_nm,
+        e3_tot_nm,
+        k_deg_per_h,
+        k_cat_per_h,
+        target_deg,
+        1_000.0,
+    );
+
+    let tier = if in_vivo_hook_penalty_pct >= 8.0 || cellular_hook_window_ratio < 15.0 {
+        ProtacPkpdTier::HookWindowLimited
+    } else if qd_target_reachable && dmed_qd_mg <= 300.0 {
+        ProtacPkpdTier::OralClinicalDegrader
+    } else if bid_target_reachable && dmed_bid_mg <= 300.0 {
+        ProtacPkpdTier::BidOralCandidate
+    } else {
+        ProtacPkpdTier::ExposureOrPotencyLimited
+    };
+
+    ProtacPkpdReport {
+        candidate_id: cand.candidate_id.clone(),
+        e3_recruiter: cand.e3_kind.name().to_string(),
+        linker_code: cand.linker_code.to_string(),
+        dose_mg,
+        dosing_interval_h: tau_h,
+        days,
+        target_half_life_h: t_half_deg,
+        k_cat_per_h,
+        f_oral_pct: pk.f_oral_pct,
+        cmax_u_plasma_nm: pk.cmax_unbound_plasma_nm,
+        kp_cell_factor,
+        ss_cmax_cell_nm: outcome.ss_cmax_cell_nm,
+        cellular_dc50_nm,
+        cellular_dmax_pct: dmax_pct,
+        cellular_c_dmax_nm: c_dmax_nm,
+        cellular_hook_d50_nm,
+        cellular_hook_window_ratio,
+        ss_peak_deg_pct: outcome.ss_peak_deg_pct,
+        ss_trough_deg_pct: outcome.ss_trough_deg_pct,
+        ss_avg_deg_pct: outcome.ss_avg_deg_pct,
+        time_above_target_h_per_day: outcome.time_above_target_h,
+        washout_t50_recovery_h: outcome.washout_t50_h,
+        in_vivo_hook_penalty_pct,
+        dmed_qd_mg,
+        dmed_bid_mg,
+        qd_target_reachable,
+        bid_target_reachable,
+        tier,
+        time_h: outcome.time_h,
+        deg_pct_curve: outcome.deg_pct_curve,
+        c_cell_nm_curve: outcome.c_cell_nm_curve,
+        cellular_dose_grid_nm,
+        cellular_deg_pct_curve,
+    }
+}
+
+/// Evaluates coupled Oral-PBPK & catalytic target degradation PK/PD across an enumerated PROTAC series.
+pub fn summarize_protac_series_pkpd(
+    rep: &ProtacDesignReport,
+    cfg: &ProtacPkpdConfig,
+    max_candidates: usize,
+) -> Vec<ProtacPkpdSummaryRow> {
+    let limit = if max_candidates == 0 {
+        rep.candidates.len()
+    } else {
+        max_candidates.min(rep.candidates.len())
+    };
+    let mut rows: Vec<ProtacPkpdSummaryRow> = rep
+        .candidates
+        .iter()
+        .take(limit)
+        .map(|c| {
+            let r = simulate_protac_degradation_pkpd(c, rep.poi_kd_nm, cfg);
+            ProtacPkpdSummaryRow {
+                rank: c.rank,
+                candidate_id: c.candidate_id.clone(),
+                e3_recruiter: c.e3_kind.name().to_string(),
+                linker_code: c.linker_code.to_string(),
+                mw: c.physchem.mw,
+                epsa_folded_a2: c.chameleon.epsa_folded_a2,
+                abbv_mps: c.chameleon.abbv_mps,
+                cooperativity_alpha: c.ternary.cooperativity_alpha,
+                f_oral_pct: r.f_oral_pct,
+                kp_cell_factor: r.kp_cell_factor,
+                cmax_u_plasma_nm: r.cmax_u_plasma_nm,
+                cellular_dc50_nm: r.cellular_dc50_nm,
+                cellular_dmax_pct: r.cellular_dmax_pct,
+                cellular_hook_window_ratio: r.cellular_hook_window_ratio,
+                ss_peak_deg_pct: r.ss_peak_deg_pct,
+                ss_trough_deg_pct: r.ss_trough_deg_pct,
+                ss_avg_deg_pct: r.ss_avg_deg_pct,
+                washout_t50_recovery_h: r.washout_t50_recovery_h,
+                in_vivo_hook_penalty_pct: r.in_vivo_hook_penalty_pct,
+                dmed_qd_mg: r.dmed_qd_mg,
+                dmed_bid_mg: r.dmed_bid_mg,
+                qd_target_reachable: r.qd_target_reachable,
+                tier: r.tier,
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.ss_trough_deg_pct
+            .partial_cmp(&a.ss_trough_deg_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.dmed_qd_mg
+                    .partial_cmp(&b.dmed_qd_mg)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    for (idx, row) in rows.iter_mut().enumerate() {
+        row.rank = idx + 1;
+    }
+    rows
+}
+
+/// Exports PROTAC coupled Oral-PBPK & catalytic degradation PK/PD rows to RFC 4180 CSV.
+pub fn export_protac_pkpd_csv(rows: &[ProtacPkpdSummaryRow]) -> String {
+    let mut out = String::from(
+        "rank,candidate_id,e3_recruiter,linker_code,mw,epsa_folded_a2,abbv_mps,cooperativity_alpha,f_oral_pct,kp_cell_factor,cmax_u_plasma_nm,cellular_dc50_nm,cellular_dmax_pct,cellular_hook_window_ratio,ss_peak_deg_pct,ss_trough_deg_pct,ss_avg_deg_pct,washout_t50_recovery_h,in_vivo_hook_penalty_pct,dmed_qd_mg,dmed_bid_mg,qd_target_reachable,pkpd_tier\n",
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "{},\"{}\",\"{}\",\"{}\",{:.1},{:.1},{:.1},{:.2},{:.2},{:.3},{:.2},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.2},{:.1},{:.1},{},\"{}\"\n",
+            r.rank,
+            r.candidate_id,
+            r.e3_recruiter,
+            r.linker_code,
+            r.mw,
+            r.epsa_folded_a2,
+            r.abbv_mps,
+            r.cooperativity_alpha,
+            r.f_oral_pct,
+            r.kp_cell_factor,
+            r.cmax_u_plasma_nm,
+            r.cellular_dc50_nm,
+            r.cellular_dmax_pct,
+            r.cellular_hook_window_ratio,
+            r.ss_peak_deg_pct,
+            r.ss_trough_deg_pct,
+            r.ss_avg_deg_pct,
+            r.washout_t50_recovery_h,
+            r.in_vivo_hook_penalty_pct,
+            r.dmed_qd_mg,
+            r.dmed_bid_mg,
+            r.qd_target_reachable,
+            r.tier.label(),
+        ));
+    }
+    out
+}
+
+/// Exports PROTAC coupled Oral-PBPK & catalytic degradation PK/PD rows to pretty JSON.
+pub fn export_protac_pkpd_json(rows: &[ProtacPkpdSummaryRow]) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::load_benchmark_26;
+
+    #[test]
+    fn test_protac_coupled_pkpd_catalytic_degradation_and_hook_effect() {
+        let bench = load_benchmark_26();
+        let poi = bench
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case("CHEMBL939"))
+            .unwrap_or(&bench[0]);
+        let rep = design_protac_series(
+            poi,
+            &[E3RecruiterKind::CrbnThalidomide5Pip, E3RecruiterKind::VhlVh032Amide],
+            0,
+            35.0,
+            90.0,
+        );
+        assert!(!rep.candidates.is_empty());
+
+        let top = &rep.candidates[0];
+        let cfg = ProtacPkpdConfig {
+            dose_mg: 100.0,
+            target_half_life_h: 18.0,
+            target_trough_deg_pct: 75.0,
+            ..ProtacPkpdConfig::default()
+        };
+        let pkpd = simulate_protac_degradation_pkpd(top, rep.poi_kd_nm, &cfg);
+
+        assert!(pkpd.cellular_dmax_pct > 55.0);
+        assert!(pkpd.cellular_dc50_nm > 0.01 && pkpd.cellular_dc50_nm < pkpd.cellular_hook_d50_nm);
+        assert!(pkpd.cellular_hook_window_ratio > 2.0);
+        // Hook effect: 24h degradation at 100 uM must be strictly below peak Dmax
+        let high_conc_deg = *pkpd.cellular_deg_pct_curve.last().unwrap() as f64;
+        assert!(
+            high_conc_deg < pkpd.cellular_dmax_pct,
+            "Expected Hook-Effect decline at 100 uM ({high_conc_deg:.1}% < Dmax {:.1}%)",
+            pkpd.cellular_dmax_pct
+        );
+        assert!(pkpd.ss_peak_deg_pct >= pkpd.ss_trough_deg_pct);
+        assert!(pkpd.time_h.len() == pkpd.deg_pct_curve.len() && pkpd.time_h.len() > 100);
+        assert!(pkpd.kp_cell_factor >= 0.15 && pkpd.kp_cell_factor <= 1.15);
+
+        // Slower target resynthesis (BTK 24h) yields longer washout recovery than rapid turnover (ER-alpha 4h)
+        let fast_cfg = ProtacPkpdConfig {
+            target_half_life_h: ProtacTargetTurnoverPreset::ErAlpha.half_life_h(),
+            ..cfg.clone()
+        };
+        let slow_cfg = ProtacPkpdConfig {
+            target_half_life_h: ProtacTargetTurnoverPreset::Btk.half_life_h(),
+            ..cfg
+        };
+        let fast_rep = simulate_protac_degradation_pkpd(top, rep.poi_kd_nm, &fast_cfg);
+        let slow_rep = simulate_protac_degradation_pkpd(top, rep.poi_kd_nm, &slow_cfg);
+        assert!(
+            slow_rep.washout_t50_recovery_h >= fast_rep.washout_t50_recovery_h,
+            "Expected slower target resynthesis to prolong washout recovery ({:.1}h vs {:.1}h)",
+            slow_rep.washout_t50_recovery_h,
+            fast_rep.washout_t50_recovery_h
+        );
+    }
+
+    #[test]
+    fn test_protac_series_pkpd_summary_csv_and_json_exports() {
+        let bench = load_benchmark_26();
+        let poi = &bench[0];
+        let rep = design_protac_series(
+            poi,
+            &[E3RecruiterKind::CrbnThalidomide5Pip],
+            0,
+            35.0,
+            90.0,
+        );
+        let cfg = ProtacPkpdConfig::default();
+        let rows = summarize_protac_series_pkpd(&rep, &cfg, 4);
+        assert!(!rows.is_empty() && rows.len() <= 4);
+        assert_eq!(rows[0].rank, 1);
+
+        let csv = export_protac_pkpd_csv(&rows);
+        assert!(csv.starts_with("rank,candidate_id,e3_recruiter,linker_code"));
+        assert!(csv.contains(&rows[0].candidate_id));
+
+        let json = export_protac_pkpd_json(&rows).expect("PROTAC PK/PD JSON export succeeds");
+        let parsed: Vec<ProtacPkpdSummaryRow> =
+            serde_json::from_str(&json).expect("PROTAC PK/PD JSON roundtrip succeeds");
+        assert_eq!(parsed.len(), rows.len());
+    }
 }

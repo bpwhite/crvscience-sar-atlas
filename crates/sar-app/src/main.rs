@@ -98,7 +98,9 @@ use sar_core::{
     summarize_dataset_oral_pbpk, DoseProjectionConfig, DosingRegimen, PbpkDosingConfig,
     PrandialState, TherapeuticTargetCompartment, grow_fragment_along_vector, summarize_dataset_fragment_efficiency, summarize_dataset_prodrug_opportunities,
     CURATED_PRODRUG_PARENTS, CURATED_RO3_SEEDS, build_chem_heatmap_rgba, design_protac_series,
-    export_protac_candidates_csv, export_warhead_swaps_csv, E3RecruiterKind, compile_smarts,
+    export_protac_candidates_csv, export_protac_pkpd_csv, export_protac_pkpd_json,
+    export_warhead_swaps_csv, simulate_protac_degradation_pkpd, summarize_protac_series_pkpd,
+    E3RecruiterKind, ProtacPkpdConfig, compile_smarts,
     compute_2d_coords, evaluate_3d_summary_profile, evaluate_physiological_pka_74, export_3d_overlay_hits_csv,
     format_3d_conformer_sdf, format_3d_overlay_sdf, generate_3d_conformer_ensemble, screen_3d_overlay_library,
     ConformerGenConfig, detect_and_align_series_mcs, dissect_brics, evaluate_admet,
@@ -1005,6 +1007,27 @@ enum Commands {
         /// Optional MDL V2000 `.sdf` output path for the assembled heterobifunctional `PROTAC` molecules.
         #[arg(long)]
         export_sdf: Option<PathBuf>,
+        /// Enable coupled Oral-PBPK + catalytic ubiquitin-proteasome target degradation PK/PD (`DC50`/`Dmax`/`dMED`) audit.
+        #[arg(long, default_value_t = false)]
+        pkpd: bool,
+        /// Nominal oral dose (`mg`) for 5-day + 48 h washout PROTAC degradation PK/PD simulation.
+        #[arg(long, default_value_t = 100.0)]
+        dose_mg: f64,
+        /// Endogenous target protein half-life `t_1/2,deg` (`h`, e.g., `6` BRD4, `12` AR, `24` BTK).
+        #[arg(long, default_value_t = 12.0)]
+        target_half_life_h: f64,
+        /// Target Day-5 steady-state trough degradation threshold (`%`) for Hook-aware `dMED` projection.
+        #[arg(long, default_value_t = 80.0)]
+        target_deg: f64,
+        /// Use BID (`12 h`) dosing interval instead of QD (`24 h`) for the time-course simulation.
+        #[arg(long, default_value_t = false)]
+        bid: bool,
+        /// Optional `.csv` output path for series PROTAC PK/PD (`DC50`, `Dmax`, `dMED`, washout & Hook penalty).
+        #[arg(long)]
+        export_pkpd_csv: Option<PathBuf>,
+        /// Optional `.json` output path for series PROTAC PK/PD summary.
+        #[arg(long)]
+        export_pkpd_json: Option<PathBuf>,
     },
     /// Profile covalent electrophile reactivity (`GSH t_1/2` & `k_inact/K_I`) and enumerate 12 reversible/irreversible warhead swaps.
     Warheads {
@@ -4950,6 +4973,13 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
             top,
             export_csv,
             export_sdf,
+            pkpd,
+            dose_mg,
+            target_half_life_h,
+            target_deg,
+            bid,
+            export_pkpd_csv,
+            export_pkpd_json,
         } => {
             let ds = load_dataset_or_project(input.as_ref(), 0.30, 6.0);
             let poi_mol = if let Some(ref smi) = smiles {
@@ -5043,6 +5073,79 @@ Residue-Mutation ddG Scan on {} ({} in {} | Robustness {:.0}/100):",
                     mols.len(),
                     sdf_out.display()
                 );
+            }
+
+            let run_pkpd = pkpd || export_pkpd_csv.is_some() || export_pkpd_json.is_some();
+            if run_pkpd {
+                let pkpd_cfg = ProtacPkpdConfig {
+                    dose_mg,
+                    dosing_interval_h: if bid { 12.0 } else { 24.0 },
+                    target_half_life_h,
+                    poi_total_nm: poi_nm,
+                    e3_total_nm: e3_nm,
+                    target_trough_deg_pct: target_deg,
+                    ..ProtacPkpdConfig::default()
+                };
+                let rows = summarize_protac_series_pkpd(&rep, &pkpd_cfg, top.max(8));
+                println!(
+                    "\n--- Coupled Oral-PBPK & Catalytic Degradation PK/PD Audit (Dose {:.0} mg {}, Target t1/2 = {:.1} h, Trough Target {:.0}%) ---",
+                    pkpd_cfg.dose_mg,
+                    if bid { "BID" } else { "QD" },
+                    pkpd_cfg.target_half_life_h,
+                    pkpd_cfg.target_trough_deg_pct
+                );
+                for r in &rows {
+                    println!(
+                        "  #{:<2} {:<24} | F_oral {:>4.1}% | Kp,cell {:.2} | DC50 {:>5.2} nM | Dmax {:>4.1}% | Day-5 Peak/Trough {:>4.1}%/{:>4.1}% | Wash t50 {:>4.1}h | HookPen {:>4.1}% | dMED QD/BID {:>5.0}/{:>5.0} mg | {}",
+                        r.rank,
+                        r.candidate_id,
+                        r.f_oral_pct,
+                        r.kp_cell_factor,
+                        r.cellular_dc50_nm,
+                        r.cellular_dmax_pct,
+                        r.ss_peak_deg_pct,
+                        r.ss_trough_deg_pct,
+                        r.washout_t50_recovery_h,
+                        r.in_vivo_hook_penalty_pct,
+                        r.dmed_qd_mg,
+                        r.dmed_bid_mg,
+                        r.tier.short_label()
+                    );
+                }
+                if let Some(first_cand) = rep.candidates.first() {
+                    let detail = simulate_protac_degradation_pkpd(first_cand, rep.poi_kd_nm, &pkpd_cfg);
+                    println!(
+                        "  Lead Detail ({}) : Time >= {:.0}% deg = {:.1} h/day | Cellular Hook Window = {:.0}x (DC50 {:.2} nM -> Hook D50 {:.0} nM)",
+                        detail.candidate_id,
+                        pkpd_cfg.target_trough_deg_pct,
+                        detail.time_above_target_h_per_day,
+                        detail.cellular_hook_window_ratio,
+                        detail.cellular_dc50_nm,
+                        detail.cellular_hook_d50_nm
+                    );
+                }
+                if let Some(ref p_csv) = export_pkpd_csv {
+                    if let Err(e) = std::fs::write(p_csv, export_protac_pkpd_csv(&rows)) {
+                        eprintln!("Failed to write PROTAC PK/PD CSV: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("Exported PROTAC PK/PD CSV -> {}", p_csv.display());
+                }
+                if let Some(ref p_json) = export_pkpd_json {
+                    match export_protac_pkpd_json(&rows) {
+                        Ok(js) => {
+                            if let Err(e) = std::fs::write(p_json, js) {
+                                eprintln!("Failed to write PROTAC PK/PD JSON: {e}");
+                                std::process::exit(1);
+                            }
+                            println!("Exported PROTAC PK/PD JSON -> {}", p_json.display());
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to serialize PROTAC PK/PD JSON: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
             }
         }
         Commands::Warheads {

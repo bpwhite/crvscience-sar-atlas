@@ -123,7 +123,9 @@ use sar_core::{
     summarize_dataset_oral_pbpk, export_metabolites_csv,
     format_grown_fragments_sdf, format_macrocycles_3d_sdf, grow_fragment_along_vector,
     build_chem_heatmap_rgba_and_scalar,
-    compile_smarts, design_protac_series, export_protac_candidates_csv, export_warhead_swaps_csv,
+    compile_smarts, design_protac_series, export_protac_candidates_csv, export_protac_pkpd_csv,
+    export_protac_pkpd_json, export_warhead_swaps_csv, simulate_protac_degradation_pkpd,
+    summarize_protac_series_pkpd, ProtacPkpdConfig, ProtacTargetTurnoverPreset,
     evaluate_3d_summary_profile, export_3d_overlay_hits_csv, format_3d_conformer_sdf, format_3d_overlay_sdf,
     generate_3d_conformer_ensemble, screen_3d_overlay_library, detect_and_align_series_mcs,
     dissect_brics, evaluate_admet, evaluate_physiological_pka_74, export_series_mcs_csv, find_pairwise_mcs,
@@ -834,6 +836,14 @@ pub struct SarAtlasGuiApp {
     protac_report: Option<ProtacDesignReport>,
     protac_export_csv_buf: String,
     protac_export_sdf_buf: String,
+    protac_show_pkpd_panel: bool,
+    protac_pkpd_dose_mg: f32,
+    protac_pkpd_target_t_half_h: f32,
+    protac_pkpd_k_cat: f32,
+    protac_pkpd_target_deg_pct: f32,
+    protac_pkpd_bid: bool,
+    protac_pkpd_export_csv_buf: String,
+    protac_pkpd_export_json_buf: String,
 
     // SMARTCyp Regioselective Phase I/II Site-of-Metabolism & Metabolite Enumerator state
     cyp_use_sketcher_target: bool,
@@ -1446,6 +1456,14 @@ impl SarAtlasGuiApp {
             protac_report: None,
             protac_export_csv_buf: "protac_degraders_bro5.csv".to_string(),
             protac_export_sdf_buf: "protac_degraders.sdf".to_string(),
+            protac_show_pkpd_panel: true,
+            protac_pkpd_dose_mg: 100.0,
+            protac_pkpd_target_t_half_h: 12.0,
+            protac_pkpd_k_cat: 1.8,
+            protac_pkpd_target_deg_pct: 80.0,
+            protac_pkpd_bid: false,
+            protac_pkpd_export_csv_buf: "protac_pkpd_degradation.csv".to_string(),
+            protac_pkpd_export_json_buf: "protac_pkpd_degradation.json".to_string(),
             cyp_use_sketcher_target: false,
             cyp_isoform_mode: 0,
             cyp_include_seq_phase2: true,
@@ -12747,6 +12765,234 @@ impl SarAtlasGuiApp {
 
                 ui.add_space(6.0);
 
+                // Section 3B: Coupled Oral-PBPK & Catalytic Ubiquitin-Proteasome Target Degradation PK/PD Auditor
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.protac_show_pkpd_panel, "");
+                        ui.label(
+                            RichText::new(
+                                "3B. Coupled Oral-PBPK & Catalytic Target Degradation PK/PD (DC50, Dmax, Hook-Aware dMED & 48h Washout)",
+                            )
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                        ui.separator();
+                        for preset in ProtacTargetTurnoverPreset::ALL {
+                            if ui.small_button(preset.label()).clicked() {
+                                self.protac_pkpd_target_t_half_h = preset.half_life_h() as f32;
+                                self.protac_pkpd_k_cat = preset.k_cat_per_h() as f32;
+                            }
+                        }
+                    });
+
+                    if self.protac_show_pkpd_panel {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Oral Dose:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.protac_pkpd_dose_mg)
+                                    .range(1.0..=1500.0)
+                                    .speed(5.0)
+                                    .suffix(" mg"),
+                            );
+                            ui.checkbox(&mut self.protac_pkpd_bid, "BID (12h)");
+                            ui.label("Target t1/2,deg:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.protac_pkpd_target_t_half_h)
+                                    .range(1.0..=96.0)
+                                    .speed(0.5)
+                                    .suffix(" h"),
+                            );
+                            ui.label("k_cat:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.protac_pkpd_k_cat)
+                                    .range(0.2..=8.0)
+                                    .speed(0.1)
+                                    .suffix(" h^-1"),
+                            );
+                            ui.label("Target Trough Deg:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.protac_pkpd_target_deg_pct)
+                                    .range(30.0..=95.0)
+                                    .speed(1.0)
+                                    .suffix(" %"),
+                            );
+                            ui.separator();
+                            let pkpd_cfg = ProtacPkpdConfig {
+                                dose_mg: self.protac_pkpd_dose_mg as f64,
+                                dosing_interval_h: if self.protac_pkpd_bid { 12.0 } else { 24.0 },
+                                target_half_life_h: self.protac_pkpd_target_t_half_h as f64,
+                                k_cat_per_h: self.protac_pkpd_k_cat as f64,
+                                poi_total_nm: self.protac_poi_conc_nm as f64,
+                                e3_total_nm: self.protac_e3_conc_nm as f64,
+                                target_trough_deg_pct: self.protac_pkpd_target_deg_pct as f64,
+                                ..ProtacPkpdConfig::default()
+                            };
+                            if ui.small_button("Export PROTAC PK/PD CSV").clicked() {
+                                let rows = summarize_protac_series_pkpd(&rep, &pkpd_cfg, 12);
+                                let out = self.protac_pkpd_export_csv_buf.trim().to_string();
+                                if !out.is_empty() {
+                                    match std::fs::write(&out, export_protac_pkpd_csv(&rows)) {
+                                        Ok(()) => {
+                                            self.status_banner = format!(
+                                                "Exported PROTAC PK/PD CSV ({} degraders) -> {out}",
+                                                rows.len()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status_banner =
+                                                format!("PROTAC PK/PD CSV write error: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.small_button("Export PROTAC PK/PD JSON").clicked() {
+                                let rows = summarize_protac_series_pkpd(&rep, &pkpd_cfg, 12);
+                                let out = self.protac_pkpd_export_json_buf.trim().to_string();
+                                if !out.is_empty() {
+                                    match export_protac_pkpd_json(&rows) {
+                                        Ok(js) => match std::fs::write(&out, js) {
+                                            Ok(()) => {
+                                                self.status_banner = format!(
+                                                    "Exported PROTAC PK/PD JSON ({} degraders) -> {out}",
+                                                    rows.len()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.status_banner =
+                                                    format!("PROTAC PK/PD JSON write error: {e}");
+                                            }
+                                        },
+                                        Err(e) => {
+                                            self.status_banner =
+                                                format!("PROTAC PK/PD JSON serialize error: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        if let Some(sel_cand) = rep.candidates.get(sel_idx) {
+                            let pkpd_cfg = ProtacPkpdConfig {
+                                dose_mg: self.protac_pkpd_dose_mg as f64,
+                                dosing_interval_h: if self.protac_pkpd_bid { 12.0 } else { 24.0 },
+                                target_half_life_h: self.protac_pkpd_target_t_half_h as f64,
+                                k_cat_per_h: self.protac_pkpd_k_cat as f64,
+                                poi_total_nm: self.protac_poi_conc_nm as f64,
+                                e3_total_nm: self.protac_e3_conc_nm as f64,
+                                target_trough_deg_pct: self.protac_pkpd_target_deg_pct as f64,
+                                ..ProtacPkpdConfig::default()
+                            };
+                            let pkpd = simulate_protac_degradation_pkpd(sel_cand, rep.poi_kd_nm, &pkpd_cfg);
+                            let [tr, tg, tb] = pkpd.tier.rgb();
+
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        pkpd.candidate_id,
+                                        pkpd.tier.label()
+                                    ))
+                                    .strong()
+                                    .color(Color32::from_rgb(tr, tg, tb)),
+                                );
+                                ui.separator();
+                                ui.monospace(format!(
+                                    "F_oral {:.1}% | Kp,cell {:.2} | Cell DC50 {:.2} nM / Dmax {:.1}% | Day-5 Peak {:.1}% / Trough {:.1}% | Wash t50 {:.1} h",
+                                    pkpd.f_oral_pct,
+                                    pkpd.kp_cell_factor,
+                                    pkpd.cellular_dc50_nm,
+                                    pkpd.cellular_dmax_pct,
+                                    pkpd.ss_peak_deg_pct,
+                                    pkpd.ss_trough_deg_pct,
+                                    pkpd.washout_t50_recovery_h
+                                ));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(format!(
+                                    "Hook-Aware dMED ({:.0}% Trough): QD = {:.0} mg{} | BID = {:.0} mg{} | Time >= Target = {:.1} h/d | In-Vivo Hook Penalty = {:.1}% | Cell Hook Ratio = {:.0}x",
+                                    pkpd_cfg.target_trough_deg_pct,
+                                    pkpd.dmed_qd_mg,
+                                    if pkpd.qd_target_reachable { "" } else { " (cap)" },
+                                    pkpd.dmed_bid_mg,
+                                    if pkpd.bid_target_reachable { "" } else { " (cap)" },
+                                    pkpd.time_above_target_h_per_day,
+                                    pkpd.in_vivo_hook_penalty_pct,
+                                    pkpd.cellular_hook_window_ratio
+                                ));
+                            });
+
+                            if pkpd.time_h.len() >= 2 && pkpd.deg_pct_curve.len() == pkpd.time_h.len() {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new((ui.available_width() - 8.0).clamp(320.0, 680.0), 86.0),
+                                    Sense::hover(),
+                                );
+                                let p = ui.painter_at(rect);
+                                p.rect_filled(rect, 4.0, Color32::from_rgb(10, 15, 28));
+                                let max_t = pkpd.time_h.last().copied().unwrap_or(168.0).max(1.0);
+                                let x_of = |t_h: f32| -> f32 {
+                                    rect.left()
+                                        + 10.0
+                                        + (t_h / max_t).clamp(0.0, 1.0) * (rect.width() - 20.0)
+                                };
+                                let y_of = |pct: f32| -> f32 {
+                                    rect.bottom()
+                                        - 14.0
+                                        - (pct / 100.0).clamp(0.0, 1.0) * (rect.height() - 24.0)
+                                };
+                                let y_tgt = y_of(self.protac_pkpd_target_deg_pct);
+                                p.line_segment(
+                                    [
+                                        Pos2::new(rect.left() + 8.0, y_tgt),
+                                        Pos2::new(rect.right() - 8.0, y_tgt),
+                                    ],
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(250, 204, 21, 150),
+                                    ),
+                                );
+                                let x_wash = x_of((pkpd.days as f32) * 24.0);
+                                p.line_segment(
+                                    [
+                                        Pos2::new(x_wash, rect.top() + 14.0),
+                                        Pos2::new(x_wash, rect.bottom() - 12.0),
+                                    ],
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(148, 163, 184, 140),
+                                    ),
+                                );
+                                let pts: Vec<Pos2> = pkpd
+                                    .time_h
+                                    .iter()
+                                    .zip(pkpd.deg_pct_curve.iter())
+                                    .map(|(&t, &deg)| Pos2::new(x_of(t), y_of(deg)))
+                                    .collect();
+                                p.add(egui::Shape::line(
+                                    pts,
+                                    Stroke::new(2.0_f32, Color32::from_rgb(tr, tg, tb)),
+                                ));
+                                p.text(
+                                    Pos2::new(rect.left() + 8.0, rect.top() + 2.0),
+                                    egui::Align2::LEFT_TOP,
+                                    format!(
+                                        "5-Day {} ({:.0} mg) + 48h Washout Target Degradation % (Yellow = {:.0}% Target | Vertical = Last Dose)",
+                                        if self.protac_pkpd_bid { "BID" } else { "QD" },
+                                        pkpd.dose_mg,
+                                        self.protac_pkpd_target_deg_pct
+                                    ),
+                                    egui::FontId::monospace(9.5),
+                                    Color32::from_rgb(203, 213, 225),
+                                );
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
                 // Section 4: Full Ranked PROTAC Linkerology, bRo5 Chameleonicity & Hook-Effect Matrix
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(
@@ -19088,6 +19334,7 @@ impl SarAtlasGuiApp {
             AuditCypDdiRisk,
             AuditDcsSafety,
             AuditCovalentPkpd,
+            AuditProtacPkpd,
         }
 
         let q = self.cmd_palette_query.trim().to_ascii_lowercase();
@@ -19129,6 +19376,7 @@ impl SarAtlasGuiApp {
             ("cyp ddi ich m12 fda aucr tdi mbi metabolism perpetrator victim risk", 76, PaletteEntry::AuditCypDdiRisk),
             ("admet dcs butler dressman slad fassif dili rule of two cad phospholipidosis bsep safety", 76, PaletteEntry::AuditDcsSafety),
             ("covalent pkpd turnover te cmed tci washout btk egfr kras target engagement", 76, PaletteEntry::AuditCovalentPkpd),
+            ("protac pkpd degradation dc50 dmax dmed hook washout brd4 ar btk irak4 oral", 76, PaletteEntry::AuditProtacPkpd),
         ] {
             if !tokens.is_empty() && tokens.iter().all(|tk| kw.contains(tk)) {
                 matches.push((sc_base, act));
@@ -19354,6 +19602,17 @@ impl SarAtlasGuiApp {
                                         activate_idx = Some(idx);
                                     }
                                 }
+                                PaletteEntry::AuditProtacPkpd => {
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            "[PROTAC Action]  Oral-PBPK & Catalytic Degradation PK/PD (DC50/Dmax/dMED & Washout)",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate_idx = Some(idx);
+                                    }
+                                }
                             }
                         }
                     });
@@ -19419,6 +19678,13 @@ impl SarAtlasGuiApp {
                         self.navigate_to_tab(WorkbenchTab::CovalentWarheads);
                         self.status_banner =
                             "Opened Coupled Oral-PBPK & Protein-Turnover Covalent Target Engagement (TE) PK/PD & cMED Audit."
+                                .to_string();
+                    }
+                    PaletteEntry::AuditProtacPkpd => {
+                        self.protac_show_pkpd_panel = true;
+                        self.navigate_to_tab(WorkbenchTab::ProtacAndBro5);
+                        self.status_banner =
+                            "Opened Coupled Oral-PBPK & Catalytic Target Degradation PK/PD (DC50/Dmax/dMED & 48h Washout) Audit."
                                 .to_string();
                     }
                 }

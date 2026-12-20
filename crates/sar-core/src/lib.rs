@@ -311,8 +311,11 @@ pub use prodrug::{
 };
 pub use protac_linker::{
     design_protac_series, detect_poi_exit_vectors, export_protac_candidates_csv,
-    solve_three_body_hook_curve, Bro5PermeabilityClass, ChameleonicityProfile, E3RecruiterKind,
-    LinkerClass, PoiExitVector, ProtacCandidate, ProtacDesignReport, TernaryHookProfile,
+    export_protac_pkpd_csv, export_protac_pkpd_json, simulate_protac_degradation_pkpd,
+    solve_ternary_complex_nm, solve_three_body_hook_curve, summarize_protac_series_pkpd,
+    Bro5PermeabilityClass, ChameleonicityProfile, E3RecruiterKind, LinkerClass, PoiExitVector,
+    ProtacCandidate, ProtacDesignReport, ProtacPkpdConfig, ProtacPkpdReport,
+    ProtacPkpdSummaryRow, ProtacPkpdTier, ProtacTargetTurnoverPreset, TernaryHookProfile,
     HOOK_CURVE_LEN,
 };
 pub use rbfe_network::{
